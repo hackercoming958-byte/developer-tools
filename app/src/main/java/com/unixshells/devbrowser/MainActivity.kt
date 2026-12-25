@@ -21,6 +21,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.webkit.*
+import androidx.documentfile.provider.DocumentFile
+import android.provider.DocumentsContract
+import android.util.Base64
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,6 +66,22 @@ class MainActivity : AppCompatActivity() {
 
     // WebView file chooser: only one Android picker can be active at a time.
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var overridesRoot: DocumentFile? = null
+    private val overridesFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val uri = result.data?.data
+            if (uri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    overridesRoot = DocumentFile.fromTreeUri(this, uri)
+                    devtoolsWebView.evaluateJavascript("window.__androidOverridesFolderReady && window.__androidOverridesFolderReady()", null)
+                } catch (e: Exception) { Log.e(TAG, "Overrides folder access failed", e) }
+            }
+        }
+    }
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -221,6 +240,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        devtoolsWebView.addJavascriptInterface(OverridesBridge(), "AndroidOverrides")
         devtoolsWebView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
                 Log.d(TAG, "DevTools: ${consoleMessage.message()}")
