@@ -74,12 +74,26 @@ class MainActivity : AppCompatActivity() {
             val uri = result.data?.data
             if (uri != null) {
                 try {
-                    contentResolver.takePersistableUriPermission(uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    val grantedFlags = result.data?.flags?.and(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    ) ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    contentResolver.takePersistableUriPermission(uri, grantedFlags)
                     overridesRoot = DocumentFile.fromTreeUri(this, uri)
+                    val folderName = overridesRoot?.name ?: "Selected folder"
+                    Log.i(TAG, "Overrides folder permission granted: $uri")
+                    Toast.makeText(this, "Folder access granted: $folderName", Toast.LENGTH_LONG).show()
                     devtoolsWebView.evaluateJavascript("window.__androidOverridesFolderReady && window.__androidOverridesFolderReady()", null)
-                } catch (e: Exception) { Log.e(TAG, "Overrides folder access failed", e) }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Overrides folder permission failed", e)
+                    Toast.makeText(this, "Folder permission failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Log.w(TAG, "Folder picker returned no URI")
+                Toast.makeText(this, "No folder was selected", Toast.LENGTH_SHORT).show()
             }
+        } else {
+            Log.i(TAG, "Overrides folder selection cancelled")
+            Toast.makeText(this, "Folder access was not granted", Toast.LENGTH_SHORT).show()
         }
     }
     private val fileChooserLauncher = registerForActivityResult(
