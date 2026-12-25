@@ -75,6 +75,7 @@ dependencies {
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.webkit:webkit:1.9.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
 
     // NanoHTTPD for local HTTP server (serves DevTools frontend)
     implementation("org.nanohttpd:nanohttpd:2.3.1")
