@@ -786,4 +786,87 @@ class MainActivity : AppCompatActivity() {
             tabManager.createTab(url)
         }
     }
+    
+    private inner class OverridesBridge {
+        @JavascriptInterface
+        fun chooseFolder() {
+            runOnUiThread {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                }
+                overridesFolderLauncher.launch(intent)
+            }
+        }
+
+        @JavascriptInterface
+        fun list(path: String): String {
+            val dir = resolve(path) ?: return "[]"
+            val out = org.json.JSONArray()
+            dir.listFiles().forEach { out.put(org.json.JSONObject().put("name", it.name ?: "").put("directory", it.isDirectory)) }
+            return out.toString()
+        }
+
+        @JavascriptInterface
+        fun readFile(path: String): String {
+            return try {
+                val file = resolve(path) ?: return ""
+                contentResolver.openInputStream(file.uri)?.use { Base64.encodeToString(it.readBytes(), Base64.NO_WRAP) } ?: ""
+            } catch (e: Exception) { Log.e(TAG, "Overrides read failed: $path", e); "" }
+        }
+
+        @JavascriptInterface
+        fun writeFile(path: String, base64: String): Boolean {
+            return try {
+                val parts = safeParts(path)
+                if (parts.isEmpty()) return false
+                var dir = overridesRoot ?: return false
+                for (part in parts.dropLast(1)) {
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory } ?: dir.createDirectory(part) ?: return false
+                }
+                val name = parts.last()
+                val file = dir.findFile(name)?.takeIf { it.isFile } ?: dir.createFile("application/octet-stream", name) ?: return false
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) } ?: return false
+                true
+            } catch (e: Exception) { Log.e(TAG, "Overrides write failed: $path", e); false }
+        }
+
+        @JavascriptInterface
+        fun deleteFile(path: String): Boolean {
+            return try { resolve(path)?.delete() ?: false } catch (e: Exception) { false }
+        }
+
+        @JavascriptInterface
+        fun createDirectory(path: String): Boolean {
+            return try {
+                var dir = overridesRoot ?: return false
+                for (part in safeParts(path)) {
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory } ?: dir.createDirectory(part) ?: return false
+                }
+                true
+            } catch (e: Exception) { false }
+        }
+
+        @JavascriptInterface
+        fun renameFile(path: String, newName: String): Boolean {
+            return try {
+                if (newName.isBlank() || newName.contains("/") || newName.contains("\\\\")) return false
+                val file = resolve(path) ?: return false
+                DocumentsContract.renameDocument(contentResolver, file.uri, newName) != null
+            } catch (e: Exception) { false }
+        }
+
+        private fun safeParts(path: String): List<String> {
+            val parts = path.replace('\\\\', '/').split('/').filter { it.isNotBlank() }
+            require(parts.none { it == "." || it == ".." })
+            return parts
+        }
+
+        private fun resolve(path: String): DocumentFile? {
+            var current = overridesRoot ?: return null
+            for (part in safeParts(path)) current = current.findFile(part) ?: return null
+            return current
+        }
+    }
+
 }
