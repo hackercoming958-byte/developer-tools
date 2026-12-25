@@ -405,6 +405,8 @@ export class IsolatedFileSystem extends PlatformFileSystem {
       fileEntry.moveTo(dirEntry, newName, fileRenamed, errorHandler.bind(this));
     }
     function fileRenamed(entry) {
+      try { window.AndroidOverrides?.renameFile?.(Common.ParsedURL.ParsedURL.encodedPathToRawPathString(path), newName); }
+      catch (error) { console.error("Overrides rename sync failed:", error); }
       callback(true, entry.name);
     }
     function errorHandler(error) {
