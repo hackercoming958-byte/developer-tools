@@ -182,17 +182,45 @@ export class InspectorFrontendHostStub {
     this.events.dispatchEventToListeners(Events.FileSystemsLoaded, []);
   }
   addFileSystem(_type) {
-    const onFileSystem = (fs) => {
-      this.#fileSystem = fs;
-      const fileSystem = {
-        fileSystemName: "sandboxedRequestedFileSystem",
-        fileSystemPath: OVERRIDES_FILE_SYSTEM_PATH,
-        rootURL: "filesystem:devtools://devtools/isolated/",
-        type: "overrides"
-      };
-      this.events.dispatchEventToListeners(Events.FileSystemAdded, { fileSystem });
+    if (!window.AndroidOverrides) {
+      Common.Console.Console.instance().error("Android folder access is unavailable.");
+      return;
+    }
+    window.__androidOverridesFolderReady = () => {
+      window.webkitRequestFileSystem(window.TEMPORARY, 64 * 1024 * 1024, async (fs) => {
+        this.#fileSystem = fs;
+        const importDirectory = async (relativePath) => {
+          let entries = [];
+          try { entries = JSON.parse(window.AndroidOverrides.list(relativePath)); } catch (error) { console.error(error); }
+          for (const item of entries) {
+            const childPath = relativePath ? relativePath + "/" + item.name : item.name;
+            if (item.directory) {
+              await new Promise((resolve, reject) => fs.root.getDirectory(childPath, {create:true}, resolve, reject));
+              await importDirectory(childPath);
+            } else {
+              const encoded = window.AndroidOverrides.readFile(childPath);
+              if (!encoded) continue;
+              const entry = await new Promise((resolve, reject) => fs.root.getFile(childPath, {create:true}, resolve, reject));
+              const blob = await (await fetch("data:application/octet-stream;base64," + encoded)).blob();
+              await new Promise((resolve, reject) => entry.createWriter(writer => {
+                writer.onerror = reject;
+                writer.onwriteend = resolve;
+                writer.write(blob);
+              }, reject));
+            }
+          }
+        };
+        await importDirectory("");
+        const fileSystem = {
+          fileSystemName: "Android Overrides",
+          fileSystemPath: OVERRIDES_FILE_SYSTEM_PATH,
+          rootURL: "filesystem:devtools://devtools/isolated/",
+          type: "overrides"
+        };
+        this.events.dispatchEventToListeners(Events.FileSystemAdded, { fileSystem });
+      }, error => console.error("Unable to create Overrides mirror", error));
     };
-    window.webkitRequestFileSystem(window.TEMPORARY, 1024 * 1024, onFileSystem);
+    window.AndroidOverrides.chooseFolder();
   }
   removeFileSystem(_fileSystemPath) {
     const removalCallback = (entries) => {
