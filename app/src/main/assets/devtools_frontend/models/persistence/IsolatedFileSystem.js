@@ -178,7 +178,7 @@ export class IsolatedFileSystem extends PlatformFileSystem {
   }
   #createFolderIfNeeded(path) {
     return new Promise((resolve) => {
-      this.domFileSystem.root.getDirectory(path, { create: true }, (dirEntry) => resolve(dirEntry), (error) => {
+      this.domFileSystem.root.getDirectory(path, { create: true }, (dirEntry) => { window.AndroidOverrides?.createDirectory?.(path.split("/").filter(Boolean).join("/")); resolve(dirEntry); }, (error) => {
         this.domFileSystem.root.getFile(
           path,
           void 0,
@@ -239,7 +239,7 @@ export class IsolatedFileSystem extends PlatformFileSystem {
     );
     return promise;
     function fileEntryLoaded(fileEntry) {
-      fileEntry.remove(fileEntryRemoved, errorHandler.bind(this));
+      fileEntry.remove(() => { window.AndroidOverrides?.deleteFile?.(Common.ParsedURL.ParsedURL.encodedPathToRawPathString(path)); fileEntryRemoved(); }, errorHandler.bind(this));
     }
     function fileEntryRemoved() {
       resolve(true);
@@ -260,7 +260,7 @@ export class IsolatedFileSystem extends PlatformFileSystem {
     );
     return promise;
     function dirEntryLoaded(dirEntry) {
-      dirEntry.removeRecursively(dirEntryRemoved, errorHandler.bind(this));
+      dirEntry.removeRecursively(() => { window.AndroidOverrides?.deleteFile?.(Common.ParsedURL.ParsedURL.encodedPathToRawPathString(path)); dirEntryRemoved(); }, errorHandler.bind(this));
     }
     function dirEntryRemoved() {
       resolve(true);
@@ -345,7 +345,20 @@ export class IsolatedFileSystem extends PlatformFileSystem {
       }
       fileWriter.write(blob);
       function fileWritten() {
-        fileWriter.onwriteend = resolve;
+        fileWriter.onwriteend = () => {
+          try {
+            const rawPath = Common.ParsedURL.ParsedURL.encodedPathToRawPathString(path);
+            let encoded = content;
+            if (!isBase64) {
+              const bytes = new TextEncoder().encode(content);
+              let binary = "";
+              for (const byte of bytes) binary += String.fromCharCode(byte);
+              encoded = btoa(binary);
+            }
+            if (window.AndroidOverrides && !window.AndroidOverrides.writeFile(rawPath, encoded)) console.error("Overrides could not write to Android folder:", rawPath);
+          } catch (error) { console.error("Overrides sync failed:", error); }
+          resolve();
+        };
         fileWriter.truncate(blob.size);
       }
     }
