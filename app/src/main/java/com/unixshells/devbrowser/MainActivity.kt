@@ -823,7 +823,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private inner class OverridesBridge {
+    inner class OverridesBridge {
         @JavascriptInterface
         fun chooseFolder() {
             openOverridesFolderPicker()
