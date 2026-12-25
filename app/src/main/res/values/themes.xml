@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.DevBrowser" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">#1a1a2e</item>
-        <item name="colorPrimaryVariant">#16213e</item>
-        <item name="colorOnPrimary">#ffffff</item>
-        <item name="colorSecondary">#0f3460</item>
-        <item name="colorSecondaryVariant">#533483</item>
-        <item name="colorOnSecondary">#ffffff</item>
-        <item name="android:statusBarColor">#0d0d1a</item>
-        <item name="android:navigationBarColor">#0d0d1a</item>
-        <item name="android:windowBackground">#1a1a2e</item>
+        <item name="colorPrimary">#0B1020</item>
+        <item name="colorPrimaryVariant">#17243A</item>
+        <item name="colorOnPrimary">#F8FAFC</item>
+        <item name="colorSecondary">#256B75</item>
+        <item name="colorSecondaryVariant">#36558A</item>
+        <item name="colorOnSecondary">#F8FAFC</item>
+        <item name="android:statusBarColor">#10182A</item>
+        <item name="android:navigationBarColor">#10182A</item>
+        <item name="android:windowBackground">#0B1020</item>
     </style>
 </resources>
