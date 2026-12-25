@@ -23,6 +23,7 @@ import android.view.inputmethod.EditorInfo
 import android.webkit.*
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.PopupMenu
 import android.util.Log
 import java.net.URLEncoder
@@ -59,6 +60,18 @@ class MainActivity : AppCompatActivity() {
     private var isTabStripVisible = false
     private var dockMode = DockMode.BOTTOM
     private lateinit var prefs: SharedPreferences
+
+    // WebView file chooser: only one Android picker can be active at a time.
+    private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingFilePathCallback
+        pendingFilePathCallback = null
+        callback?.onReceiveValue(
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        )
+    }
 
     enum class DockMode { BOTTOM, RIGHT }
 
@@ -133,10 +146,29 @@ class MainActivity : AppCompatActivity() {
             onTabListChanged = { updateTabStrip() },
             onPageStarted = { url -> urlBar.setText(url) },
             onPageFinished = { url -> urlBar.setText(url) },
-            onTitleChanged = { _ -> updateTabStrip() }
+            onTitleChanged = { _ -> updateTabStrip() },
+            onShowFileChooser = { callback, params -> showWebFileChooser(callback, params) }
         )
 
         tabManager.updateDesktopMode(prefs.getBoolean("desktop_mode_default", true))
+    }
+
+    private fun showWebFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams
+    ): Boolean {
+        // Cancel any stale request before starting a new picker.
+        pendingFilePathCallback?.onReceiveValue(null)
+        pendingFilePathCallback = callback
+        return try {
+            fileChooserLauncher.launch(params.createIntent())
+            true
+        } catch (error: Exception) {
+            pendingFilePathCallback = null
+            callback.onReceiveValue(null)
+            Log.e(TAG, "Unable to open file picker", error)
+            false
+        }
     }
 
     private fun setupDownloadListener(webView: WebView) {
