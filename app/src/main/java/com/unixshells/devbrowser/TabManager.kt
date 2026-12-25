@@ -24,7 +24,11 @@ class TabManager(
     private val onTabListChanged: () -> Unit,
     private val onPageStarted: (String) -> Unit,
     private val onPageFinished: (String) -> Unit,
-    private val onTitleChanged: (String) -> Unit
+    private val onTitleChanged: (String) -> Unit,
+    private val onShowFileChooser: (
+        android.webkit.ValueCallback<Array<android.net.Uri>>,
+        WebChromeClient.FileChooserParams
+    ) -> Boolean
 ) {
     companion object {
         private const val TAG = "TabManager"
@@ -126,6 +130,14 @@ class TabManager(
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: android.webkit.ValueCallback<Array<android.net.Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                return onShowFileChooser(filePathCallback, fileChooserParams)
+            }
+
             override fun onReceivedTitle(view: WebView, title: String?) {
                 findTabByWebView(view)?.let { tab ->
                     tab.title = title ?: tab.url
