@@ -28,6 +28,8 @@ Two WebViews: one is your browser, the other runs the real Chrome DevTools front
 
 Requires JDK 17 and Android SDK (API 35).
 
+Pushes to `fix/android-file-picker` and `feature/overrides-and-ui-refresh` also trigger the GitHub Actions APK build. The generated debug APK is published as the `developer-tools-debug-apk` workflow artifact.
+
 ## License
 
 MIT. See [NOTICE](NOTICE) for third-party licenses (Chromium DevTools, NanoHTTPD, AndroidX).
