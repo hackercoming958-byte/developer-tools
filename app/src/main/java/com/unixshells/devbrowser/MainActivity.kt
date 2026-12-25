@@ -633,7 +633,7 @@ class MainActivity : AppCompatActivity() {
                 ?.replace("\\t", "\t")
                 ?.replace("\\\"", "\"")
                 ?.replace("\\/", "/")
-                ?.replace("\\\\", "\\")
+                ?.replace("\\", "\\")
 
             if (decoded != null) {
                 val sourceTab = tabManager.createTab("about:blank")
@@ -850,14 +850,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun renameFile(path: String, newName: String): Boolean {
             return try {
-                if (newName.isBlank() || newName.contains("/") || newName.contains("\\\\")) return false
+                if (newName.isBlank() || newName.contains("/") || newName.contains("\\")) return false
                 val file = resolve(path) ?: return false
                 DocumentsContract.renameDocument(contentResolver, file.uri, newName) != null
             } catch (e: Exception) { false }
         }
 
         private fun safeParts(path: String): List<String> {
-            val parts = path.replace('\\\\', '/').split('/').filter { it.isNotBlank() }
+            val parts = path.replace('\\', '/').split('/').filter { it.isNotBlank() }
             require(parts.none { it == "." || it == ".." })
             return parts
         }
