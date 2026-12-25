@@ -677,9 +677,16 @@ class MainActivity : AppCompatActivity() {
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menuInflater.inflate(R.menu.main_menu, popup.menu)
+        // Native fallback: DevTools' hosted frontend may not route addFileSystem
+        // to the Android bridge. This entry opens the Android SAF picker directly.
+        popup.menu.add(0, 0x484D, 0, "Choose Overrides Folder")
 
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                0x484D -> {
+                    openOverridesFolderPicker()
+                    true
+                }
                 R.id.menu_new_tab -> {
                     tabManager.createTab("about:blank")
                     if (!isTabStripVisible) toggleTabStrip()
@@ -787,15 +794,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
     
-    private inner class OverridesBridge {
-        @JavascriptInterface
-        fun chooseFolder() {
-            runOnUiThread {
+    private fun openOverridesFolderPicker() {
+        runOnUiThread {
+            try {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                 }
+                Log.i(TAG, "Launching Android document-tree picker for Overrides")
                 overridesFolderLauncher.launch(intent)
+            } catch (error: Exception) {
+                Log.e(TAG, "Unable to launch Overrides folder picker", error)
+                Toast.makeText(this, "Cannot open folder picker: ${error.message}", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private inner class OverridesBridge {
+        @JavascriptInterface
+        fun chooseFolder() {
+            openOverridesFolderPicker()
         }
 
         @JavascriptInterface
