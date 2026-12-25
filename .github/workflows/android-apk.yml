@@ -5,6 +5,7 @@ on:
     branches:
       - "fix/android-file-picker"
       - "feature/overrides-and-ui-refresh"
+      - "feature/android-saf-overrides"
   workflow_dispatch:
 
 permissions:
