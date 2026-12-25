@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "fix/android-file-picker"
+      - "feature/overrides-and-ui-refresh"
   workflow_dispatch:
 
 permissions:
