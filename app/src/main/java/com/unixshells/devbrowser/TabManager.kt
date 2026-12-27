@@ -28,7 +28,8 @@ class TabManager(
     private val onShowFileChooser: (
         android.webkit.ValueCallback<Array<android.net.Uri>>,
         WebChromeClient.FileChooserParams
-    ) -> Boolean
+    ) -> Boolean,
+    private val getOverrideResponse: (String) -> android.webkit.WebResourceResponse?
 ) {
     companion object {
         private const val TAG = "TabManager"
@@ -127,6 +128,14 @@ class TabManager(
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean = false
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): android.webkit.WebResourceResponse? {
+                return getOverrideResponse(request.url.toString())
+                    ?: super.shouldInterceptRequest(view, request)
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
