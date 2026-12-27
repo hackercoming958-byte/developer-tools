@@ -50,7 +50,7 @@ class DevToolsServer(
     }
 
     private fun serveBundled(uri: String, @Suppress("UNUSED_PARAMETER") session: IHTTPSession): Response {
-        val assetPath = "$DEVTOOLS_ASSETS_PATH${uri}"
+        val assetPath = "$DEVTOOLS_ASSETS_PATH\${uri}"
 
         return try {
             val mimeType = getMimeType(uri)
@@ -64,7 +64,7 @@ class DevToolsServer(
             }
         } catch (e: IOException) {
             try {
-                val html = context.assets.open("${assetPath}/index.html")
+                val html = context.assets.open("\${assetPath}/index.html")
                     .bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                 val injected = injectOverridesBridge(html)
                 newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", injected)
@@ -116,7 +116,41 @@ class DevToolsServer(
                     return window.AndroidOverrides || null;
                 }
 
-                function triggerChooseFolder() {
+                function encodeBase64Utf8(str) {
+                    const bytes = new TextEncoder().encode(String(str || ''));
+                    let bin = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return btoa(bin);
+                }
+
+                function decodeBase64Utf8(b64) {
+                    if (!b64) return '';
+                    const clean = String(b64).replace(/\s+/g, '');
+                    const bin = atob(clean);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) {
+                        bytes[i] = bin.charCodeAt(i);
+                    }
+                    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+                }
+
+                function queryHasFolder() {
+                    const bridge = getBridge();
+                    if (bridge && typeof bridge.hasFolder === 'function') {
+                        try {
+                            return Boolean(bridge.hasFolder());
+                        } catch (_) {}
+                    }
+                    return Boolean(window.__androidOverridesHasFolder);
+                }
+
+                function triggerChooseFolder(pendingUrl) {
+                    if (pendingUrl) {
+                        state.pendingOverrideUrl = pendingUrl;
+                    }
                     const bridge = getBridge();
                     if (bridge && typeof bridge.chooseFolder === 'function') {
                         bridge.chooseFolder();
@@ -140,37 +174,26 @@ class DevToolsServer(
 
                 function safeReadFile(path) {
                     const bridge = getBridge();
-                    if (!bridge) return null;
+                    if (!bridge || typeof bridge.readFile !== 'function') return '';
                     try {
-                        if (typeof bridge.readText === 'function') {
-                            return bridge.readText(path);
-                        }
-                        if (typeof bridge.readFile === 'function') {
-                            return bridge.readFile(path);
-                        }
+                        const b64 = bridge.readFile(path);
+                        return decodeBase64Utf8(b64);
                     } catch (e) {
                         console.warn('Overrides read failed:', e);
+                        return '';
                     }
-                    return null;
                 }
 
-                function safeWriteFile(path, content) {
+                function safeWriteFileText(path, content) {
                     const bridge = getBridge();
-                    if (!bridge) return false;
+                    if (!bridge || typeof bridge.writeFile !== 'function') return false;
                     try {
-                        if (typeof bridge.writeText === 'function') {
-                            return Boolean(bridge.writeText(path, content));
-                        }
-                        if (typeof bridge.writeFile === 'function') {
-                            return Boolean(bridge.writeFile(path, content));
-                        }
-                        if (typeof bridge.saveFile === 'function') {
-                            return Boolean(bridge.saveFile(path, content));
-                        }
+                        const b64 = encodeBase64Utf8(content);
+                        return Boolean(bridge.writeFile(path, b64));
                     } catch (e) {
                         console.warn('Overrides write failed:', e);
+                        return false;
                     }
-                    return false;
                 }
 
                 function notifyOverridesReload(forceOverride) {
@@ -186,22 +209,38 @@ class DevToolsServer(
                     } catch (e) {
                         console.warn('Overrides reload notify failed:', e);
                     }
+                    renderPanel();
                 }
 
                 function urlToOverrideRelativePath(rawUrl) {
                     try {
                         const u = new URL(rawUrl);
-                        const rawParts = (u.pathname || '/').split('/').filter(Boolean);
-                        const cleanParts = rawParts.map(function(part) {
-                            try { return decodeURIComponent(part); }
-                            catch (_) { return part; }
-                        });
-                        const cleanPath = cleanParts.join('/') || 'index.html';
+                        let cleanPath = (u.pathname || '/').replace(/^\/+/, '');
+                        if (!cleanPath || cleanPath.endsWith('/')) {
+                            cleanPath += 'index.html';
+                        }
                         const safeHost = u.host.replace(/[^a-zA-Z0-9._-]/g, '_');
                         return safeHost + '/' + cleanPath;
                     } catch (e) {
-                        return String(rawUrl || 'override_file').replace(/[^a-zA-Z0-9._-\/]/g, '_');
+                        const fallback = String(rawUrl || 'override_file')
+                            .split('?')[0]
+                            .replace(/[^a-zA-Z0-9._-\/]/g, '_');
+                        return fallback || 'override_file';
                     }
+                }
+
+                function extractUrlFromElement(el) {
+                    if (!el) return '';
+                    const attrs = ['href', 'src', 'data-url', 'title', 'aria-label'];
+                    for (let i = 0; i < attrs.length; i++) {
+                        const val = el.getAttribute && el.getAttribute(attrs[i]);
+                        if (val && /^https?:\/\//i.test(val.trim())) {
+                            return val.trim();
+                        }
+                    }
+                    const text = (el.textContent || '').trim();
+                    const match = text.match(/https?:\/\/[^\s"'<>]+/i);
+                    return match ? match[0] : '';
                 }
 
                 function hideNativeSelectFolderButtons() {
@@ -210,7 +249,7 @@ class DevToolsServer(
                     candidates.forEach(function(el) {
                         if (el.closest && el.closest('#' + BRIDGE_ID)) return;
                         const text = (el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                        if (text === 'select folder' || text === 'add folder' || text.includes('select folder')) {
+                        if (text.includes('select folder') || text.includes('add folder')) {
                             el.style.setProperty('display', 'none', 'important');
                             el.setAttribute('data-devbrowser-hidden', '1');
                         }
@@ -227,7 +266,7 @@ class DevToolsServer(
                         : null;
 
                     host.addFileSystem = function(type) {
-                        if (state.hasFolder) {
+                        if (queryHasFolder()) {
                             refreshOverridesState(state.folderName);
                             return;
                         }
@@ -276,7 +315,7 @@ class DevToolsServer(
 
                         const pickBtn = document.createElement('button');
                         pickBtn.id = BRIDGE_ID + '-pick';
-                        pickBtn.textContent = 'Select Folder';
+                        pickBtn.textContent = 'Select folder for overrides';
                         pickBtn.style.cssText = 'background:#4fc3f7;color:#111;border:none;border-radius:4px;padding:4px 8px;font-weight:600;cursor:pointer;';
                         pickBtn.onclick = function() { triggerChooseFolder(); };
 
@@ -293,8 +332,8 @@ class DevToolsServer(
                             'right:10px',
                             'bottom:48px',
                             'z-index:2147483647',
-                            'width:310px',
-                            'max-height:360px',
+                            'width:320px',
+                            'max-height:380px',
                             'overflow:auto',
                             'background:#181825',
                             'color:#cdd6f4',
@@ -319,7 +358,6 @@ class DevToolsServer(
 
                     const pickBtn = document.getElementById(BRIDGE_ID + '-pick');
                     if (pickBtn) {
-                        // (1) Hide Select Folder button once a folder is chosen
                         pickBtn.style.display = state.hasFolder ? 'none' : 'inline-block';
                     }
                 }
@@ -332,7 +370,6 @@ class DevToolsServer(
                             : '';
                     }
 
-                    // Sort: directories first, then files
                     entries.sort(function(a, b) {
                         if (Boolean(a.directory) !== Boolean(b.directory)) {
                             return a.directory ? -1 : 1;
@@ -347,13 +384,13 @@ class DevToolsServer(
 
                         if (item.directory) {
                             const isOpen = state.expandedDirs.has(itemPath);
-                            const arrow = isOpen ? '▾' : '▸';
+                            const arrow = isOpen ? '\u25BE' : '\u25B8';
                             const childrenHtml = isOpen ? buildTreeHtml(itemPath, depth + 1) : '';
                             return (
                                 '<div>' +
                                     '<div data-dir="' + encodeURIComponent(itemPath) + '" ' +
                                          'style="padding:4px 6px 4px ' + pad + 'px;cursor:pointer;border-radius:4px;user-select:none;color:#89b4fa;">' +
-                                        arrow + ' 📁 ' + escapeHtml(name) +
+                                        arrow + ' \uD83D\uDCC1 ' + escapeHtml(name) +
                                     '</div>' +
                                     childrenHtml +
                                 '</div>'
@@ -365,7 +402,7 @@ class DevToolsServer(
                                      'style="padding:4px 6px 4px ' + pad + 'px;cursor:pointer;border-radius:4px;' +
                                             'background:' + (active ? '#313244' : 'transparent') + ';' +
                                             'color:' + (active ? '#a6e3a1' : '#cdd6f4') + ';">' +
-                                    '📄 ' + escapeHtml(name) +
+                                    '\uD83D\uDCC4 ' + escapeHtml(name) +
                                 '</div>'
                             );
                         }
@@ -383,7 +420,7 @@ class DevToolsServer(
                 function openFileInEditor(filePath) {
                     const content = safeReadFile(filePath);
                     state.activeFilePath = filePath;
-                    state.activeFileContent = content !== null ? String(content) : '';
+                    state.activeFileContent = content;
 
                     const panel = document.getElementById(BRIDGE_ID + '-panel');
                     if (!panel) return;
@@ -396,13 +433,17 @@ class DevToolsServer(
                     if (!panel) return;
 
                     if (!state.hasFolder) {
-                        panel.innerHTML = '<div style="color:#7f849c;padding:6px;">No overrides folder selected.</div>';
+                        panel.innerHTML =
+                            '<div style="color:#7f849c;padding:6px;">No overrides folder selected.</div>' +
+                            '<button id="' + BRIDGE_ID + '-panel-pick" style="background:#4fc3f7;color:#111;border:none;border-radius:4px;padding:6px 10px;font-weight:600;cursor:pointer;width:100%;">Select folder for overrides</button>';
+                        const btn = document.getElementById(BRIDGE_ID + '-panel-pick');
+                        if (btn) btn.onclick = function() { triggerChooseFolder(); };
                         return;
                     }
 
                     const header =
                         '<div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid #313244;">' +
-                            '<strong style="color:#f5e0dc;">📁 ' + escapeHtml(state.folderName || 'Overrides') + '</strong>' +
+                            '<strong style="color:#f5e0dc;">\uD83D\uDCC1 ' + escapeHtml(state.folderName || 'Overrides') + '</strong>' +
                             '<span style="font-size:11px;color:#a6e3a1;">' + (state.overridesEnabled ? 'OVERRIDE ON' : 'READY') + '</span>' +
                         '</div>';
 
@@ -412,7 +453,7 @@ class DevToolsServer(
                         ? (
                             '<div style="margin-top:8px;padding-top:8px;border-top:1px solid #313244;">' +
                                 '<div style="font-size:11px;color:#94e2d5;margin-bottom:4px;">Editing: ' + escapeHtml(state.activeFilePath) + '</div>' +
-                                '<textarea id="' + BRIDGE_ID + '-editor" style="width:100%;height:120px;background:#11111b;color:#cdd6f4;border:1px solid #45475a;border-radius:4px;padding:6px;font-family:monospace;font-size:11px;box-sizing:border-box;">' +
+                                '<textarea id="' + BRIDGE_ID + '-editor" style="width:100%;height:130px;background:#11111b;color:#cdd6f4;border:1px solid #45475a;border-radius:4px;padding:6px;font-family:monospace;font-size:11px;box-sizing:border-box;">' +
                                     escapeHtml(state.activeFileContent) +
                                 '</textarea>' +
                                 '<div style="display:flex;gap:6px;margin-top:6px;">' +
@@ -442,16 +483,13 @@ class DevToolsServer(
                     });
 
                     const saveBtn = document.getElementById(BRIDGE_ID + '-save');
-                    if (saveBtn) {
-                        saveBtn.onclick = function() { saveActiveFile(); };
-                    }
+                    if (saveBtn) saveBtn.onclick = function() { saveActiveFile(); };
 
                     const applyBtn = document.getElementById(BRIDGE_ID + '-apply');
                     if (applyBtn) {
                         applyBtn.onclick = function() {
-                            if (saveActiveFile()) {
-                                notifyOverridesReload(true);
-                            }
+                            saveActiveFile();
+                            notifyOverridesReload(true);
                         };
                     }
                 }
@@ -460,7 +498,7 @@ class DevToolsServer(
                     if (!state.activeFilePath) return false;
                     const editor = document.getElementById(BRIDGE_ID + '-editor');
                     const content = editor ? editor.value : state.activeFileContent;
-                    const ok = safeWriteFile(state.activeFilePath, content);
+                    const ok = safeWriteFileText(state.activeFilePath, content);
                     if (ok) {
                         state.activeFileContent = content;
                         const status = document.getElementById(BRIDGE_ID + '-status');
@@ -470,21 +508,15 @@ class DevToolsServer(
                 }
 
                 function handleOverrideContentForUrl(rawUrl, fallbackContent) {
-                    // (3) Never ask for folder again if one is already selected
+                    const targetUrl = rawUrl || state.lastSelectedUrl || '';
+                    state.hasFolder = queryHasFolder();
+
                     if (!state.hasFolder) {
-                        state.pendingOverrideUrl = rawUrl || state.lastSelectedUrl || '';
-                        triggerChooseFolder();
+                        triggerChooseFolder(targetUrl);
                         return;
                     }
 
-                    const sourceUrl = rawUrl || state.lastSelectedUrl;
-                    if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl)) {
-                        const status = document.getElementById(BRIDGE_ID + '-status');
-                        if (status) status.textContent = 'Could not identify the selected resource URL';
-                        return;
-                    }
-
-                    const relPath = urlToOverrideRelativePath(sourceUrl);
+                    const relPath = urlToOverrideRelativePath(targetUrl || 'resource.txt');
                     const parts = relPath.split('/');
                     parts.pop();
                     let acc = '';
@@ -494,11 +526,7 @@ class DevToolsServer(
                     });
 
                     const writeAndOpen = function(text) {
-                        if (!safeWriteFile(relPath, text || '')) {
-                            const status = document.getElementById(BRIDGE_ID + '-status');
-                            if (status) status.textContent = 'Could not save resource into Overrides folder';
-                            return;
-                        }
+                        safeWriteFileText(relPath, text || '');
                         openFileInEditor(relPath);
                     };
 
@@ -507,24 +535,22 @@ class DevToolsServer(
                         return;
                     }
 
-                    fetch(sourceUrl)
-                        .then(function(response) {
-                            if (!response.ok) throw new Error('HTTP ' + response.status);
-                            return response.text();
-                        })
-                        .then(writeAndOpen)
-                        .catch(function(error) {
-                            console.warn('Could not load selected resource for override:', error);
-                            const status = document.getElementById(BRIDGE_ID + '-status');
-                            if (status) status.textContent = 'Could not load resource content (check CORS/access)';
-                        });
+                    if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+                        fetch(targetUrl)
+                            .then(function(r) { return r.text(); })
+                            .then(writeAndOpen)
+                            .catch(function() { writeAndOpen(''); });
+                    } else {
+                        writeAndOpen('');
+                    }
                 }
 
                 function refreshOverridesState(folderName) {
-                    const wasFolderSelected = state.hasFolder;
                     const bridge = getBridge();
-                    state.hasFolder = bridge && typeof bridge.hasFolder === 'function' ? Boolean(bridge.hasFolder()) : false;
-                    state.folderName = folderName || (bridge && typeof bridge.getFolderName === 'function' ? bridge.getFolderName() : '') || '';
+                    state.hasFolder = queryHasFolder();
+                    state.folderName = folderName ||
+                        (bridge && typeof bridge.getFolderName === 'function' ? bridge.getFolderName() : '') ||
+                        window.__androidOverridesFolderName || '';
 
                     ensureUiBar();
                     hideNativeSelectFolderButtons();
@@ -542,11 +568,10 @@ class DevToolsServer(
                     }
                     renderPanel();
 
-                    // Resume an Override content action after Android returns the selected folder.
-                    if (!wasFolderSelected && state.hasFolder && state.pendingOverrideUrl) {
-                        const pendingUrl = state.pendingOverrideUrl;
+                    if (state.hasFolder && state.pendingOverrideUrl) {
+                        const queued = state.pendingOverrideUrl;
                         state.pendingOverrideUrl = '';
-                        setTimeout(function() { handleOverrideContentForUrl(pendingUrl); }, 0);
+                        handleOverrideContentForUrl(queued);
                     }
                 }
 
@@ -554,30 +579,22 @@ class DevToolsServer(
                     refreshOverridesState(folderName);
                 };
 
-                // Track selected URLs & intercept "Override content" clicks.
-                // composedPath also sees controls rendered inside DevTools shadow roots.
+                document.addEventListener('contextmenu', function(ev) {
+                    const target = ev.target && ev.target.closest
+                        ? ev.target.closest('a,img,script,link,[title],[aria-label],.tree-outline-item')
+                        : null;
+                    const found = extractUrlFromElement(target);
+                    if (found) state.lastSelectedUrl = found;
+                }, true);
+
                 document.addEventListener('click', function(ev) {
-                    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
-                    const elements = path.filter(function(node) { return node && node.nodeType === 1; });
-                    const target = elements.find(function(node) {
-                        return node.matches && node.matches('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]');
-                    }) || (ev.target && ev.target.closest ? ev.target.closest('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]') : null);
+                    const target = ev.target && ev.target.closest
+                        ? ev.target.closest('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]')
+                        : null;
                     if (!target) return;
 
-                    // Look through the clicked DevTools item and its ancestors for a resource URL.
-                    let clickedUrl = '';
-                    for (let i = 0; i < elements.length && !clickedUrl; i++) {
-                        const node = elements[i];
-                        const candidates = ['data-url', 'data-href', 'href', 'title', 'aria-label'];
-                        for (let j = 0; j < candidates.length; j++) {
-                            const value = node.getAttribute && node.getAttribute(candidates[j]);
-                            if (value && /^https?:\/\//i.test(value)) {
-                                clickedUrl = value;
-                                break;
-                            }
-                        }
-                    }
-                    if (clickedUrl) state.lastSelectedUrl = clickedUrl;
+                    const foundUrl = extractUrlFromElement(target);
+                    if (foundUrl) state.lastSelectedUrl = foundUrl;
 
                     const label = (target.textContent || target.getAttribute('aria-label') || '').trim().toLowerCase();
 
@@ -589,7 +606,7 @@ class DevToolsServer(
                     }
 
                     if (label.includes('select folder') || label.includes('add folder')) {
-                        if (state.hasFolder) {
+                        if (queryHasFolder()) {
                             ev.preventDefault();
                             ev.stopPropagation();
                             refreshOverridesState(state.folderName);
@@ -602,7 +619,6 @@ class DevToolsServer(
                     }
                 }, true);
 
-                // (4) Ctrl+S (save) and Ctrl+Shift+R (reload with overrides)
                 window.addEventListener('keydown', function(ev) {
                     const isMod = ev.ctrlKey || ev.metaKey;
                     if (!isMod) return;
@@ -617,23 +633,20 @@ class DevToolsServer(
                     } else if (key === 'r' && ev.shiftKey) {
                         ev.preventDefault();
                         ev.stopPropagation();
-                        if (state.activeFilePath && !saveActiveFile()) return;
+                        saveActiveFile();
                         notifyOverridesReload(true);
                     }
                 }, true);
 
                 const hookTimer = setInterval(function() {
                     hookInspectorHost();
-                    if (document.body) {
-                        ensureUiBar();
-                        if (!state.hasFolder) {
-                            const bridge = getBridge();
-                            if (bridge && typeof bridge.hasFolder === 'function' && bridge.hasFolder()) {
-                                refreshOverridesState(window.__androidOverridesFolderName || '');
-                            }
-                        } else {
-                            hideNativeSelectFolderButtons();
-                        }
+                    if (!document.body) return;
+                    ensureUiBar();
+                    const liveHasFolder = queryHasFolder();
+                    if (liveHasFolder !== state.hasFolder) {
+                        refreshOverridesState(window.__androidOverridesFolderName || '');
+                    } else if (state.hasFolder) {
+                        hideNativeSelectFolderButtons();
                     }
                 }, 800);
 
@@ -645,7 +658,7 @@ class DevToolsServer(
     private fun serveHostedRedirect(uri: String, session: IHTTPSession): Response {
         if (uri.endsWith(".html")) {
             val wsParam = session.parameters["ws"]?.firstOrNull() ?: ""
-            val hostedUrl = "$HOSTED_DEVTOOLS_BASE${uri}" +
+            val hostedUrl = "$HOSTED_DEVTOOLS_BASE\${uri}" +
                 if (wsParam.isNotEmpty()) "?ws=$wsParam" else ""
 
             val shimHtml = """
