@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
         private const val CDP_HTTP_PORT = 9222
         private const val CDP_WS_PORT = 9223
         private const val DEVTOOLS_PORT = 9224
+        private const val PREF_OVERRIDES_TREE_URI = "overrides_tree_uri"
     }
 
     // Views
@@ -74,15 +75,20 @@ class MainActivity : AppCompatActivity() {
             val uri = result.data?.data
             if (uri != null) {
                 try {
-                    val grantedFlags = result.data?.flags?.and(
+                    val requestedFlags =
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    ) ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    val grantedFlags = result.data?.flags?.and(requestedFlags)?.takeIf { it != 0 }
+                        ?: requestedFlags
                     contentResolver.takePersistableUriPermission(uri, grantedFlags)
+
+                    // Persist the tree URI so it survives app restarts.
+                    prefs.edit().putString(PREF_OVERRIDES_TREE_URI, uri.toString()).apply()
                     overridesRoot = DocumentFile.fromTreeUri(this, uri)
+
                     val folderName = overridesRoot?.name ?: "Selected folder"
-                    Log.i(TAG, "Overrides folder permission granted: $uri")
+                    Log.i(TAG, "Overrides folder permission granted and saved: $uri")
                     Toast.makeText(this, "Folder access granted: $folderName", Toast.LENGTH_LONG).show()
-                    devtoolsWebView.evaluateJavascript("window.__androidOverridesFolderReady && window.__androidOverridesFolderReady()", null)
+                    notifyDevToolsOverridesReady()
                 } catch (e: Exception) {
                     Log.e(TAG, "Overrides folder permission failed", e)
                     Toast.makeText(this, "Folder permission failed: ${e.message}", Toast.LENGTH_LONG).show()
@@ -114,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences("devbrowser_settings", Context.MODE_PRIVATE)
+        restoreOverridesRoot()
 
         findViews()
         setupWindowInsets()
@@ -131,6 +138,48 @@ class MainActivity : AppCompatActivity() {
         // Create first tab
         val intentUrl = intent?.dataString
         tabManager.createTab(intentUrl ?: "https://www.google.com")
+    }
+
+    private fun restoreOverridesRoot() {
+        val savedUriString = prefs.getString(PREF_OVERRIDES_TREE_URI, null) ?: return
+        try {
+            val savedUri = Uri.parse(savedUriString)
+            val hasPermission = contentResolver.persistedUriPermissions.any {
+                it.uri == savedUri && (it.isReadPermission || it.isWritePermission)
+            }
+            if (hasPermission) {
+                val root = DocumentFile.fromTreeUri(this, savedUri)
+                if (root != null && root.exists() && root.isDirectory) {
+                    overridesRoot = root
+                    Log.i(TAG, "Restored Overrides folder: ${root.name} ($savedUri)")
+                    return
+                }
+            }
+            Log.w(TAG, "Saved Overrides folder permission is no longer valid, clearing preference")
+            prefs.edit().remove(PREF_OVERRIDES_TREE_URI).apply()
+            overridesRoot = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to restore Overrides folder", e)
+            prefs.edit().remove(PREF_OVERRIDES_TREE_URI).apply()
+            overridesRoot = null
+        }
+    }
+
+    private fun notifyDevToolsOverridesReady() {
+        val folderNameJson = org.json.JSONObject.quote(overridesRoot?.name ?: "")
+        val hasFolder = overridesRoot != null
+        val js = """
+            (function() {
+                window.__androidOverridesHasFolder = $hasFolder;
+                window.__androidOverridesFolderName = $folderNameJson;
+                if (typeof window.__androidOverridesFolderReady === 'function') {
+                    window.__androidOverridesFolderReady($folderNameJson);
+                }
+            })();
+        """.trimIndent()
+        devtoolsWebView.post {
+            devtoolsWebView.evaluateJavascript(js, null)
+        }
     }
 
     private fun setupWindowInsets() {
@@ -251,6 +300,9 @@ class MainActivity : AppCompatActivity() {
             ): Boolean = false
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (overridesRoot != null) {
+                    notifyDevToolsOverridesReady()
+                }
             }
         }
 
@@ -485,11 +537,6 @@ class MainActivity : AppCompatActivity() {
         isDevToolsVisible = false
     }
 
-    /**
-     * Hides DevTools panels that don't work with WebView's CDP implementation.
-     * Runs after the DevTools frontend has loaded. Uses MutationObserver to
-     * catch panels registered after initial load.
-     */
     private fun sendInspectCommand() {
         if (!isDevToolsVisible) showDevTools()
         // Activate element picker via CDP — send Overlay.setInspectMode
@@ -807,12 +854,16 @@ class MainActivity : AppCompatActivity() {
             tabManager.createTab(url)
         }
     }
-    
+
     private fun openOverridesFolderPicker() {
         runOnUiThread {
             try {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    )
                 }
                 Log.i(TAG, "Launching Android document-tree picker for Overrides")
                 overridesFolderLauncher.launch(intent)
@@ -830,10 +881,25 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun hasFolder(): Boolean = overridesRoot != null
+
+        @JavascriptInterface
+        fun getFolderName(): String = overridesRoot?.name ?: ""
+
+        @JavascriptInterface
+        fun getFolderUri(): String = prefs.getString(PREF_OVERRIDES_TREE_URI, "") ?: ""
+
+        @JavascriptInterface
         fun list(path: String): String {
             val dir = resolve(path) ?: return "[]"
             val out = org.json.JSONArray()
-            dir.listFiles().forEach { out.put(org.json.JSONObject().put("name", it.name ?: "").put("directory", it.isDirectory)) }
+            dir.listFiles().forEach {
+                out.put(
+                    org.json.JSONObject()
+                        .put("name", it.name ?: "")
+                        .put("directory", it.isDirectory)
+                )
+            }
             return out.toString()
         }
 
@@ -841,8 +907,13 @@ class MainActivity : AppCompatActivity() {
         fun readFile(path: String): String {
             return try {
                 val file = resolve(path) ?: return ""
-                contentResolver.openInputStream(file.uri)?.use { Base64.encodeToString(it.readBytes(), Base64.NO_WRAP) } ?: ""
-            } catch (e: Exception) { Log.e(TAG, "Overrides read failed: $path", e); "" }
+                contentResolver.openInputStream(file.uri)?.use {
+                    Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
+                } ?: ""
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides read failed: $path", e)
+                ""
+            }
         }
 
         @JavascriptInterface
@@ -852,14 +923,22 @@ class MainActivity : AppCompatActivity() {
                 if (parts.isEmpty()) return false
                 var dir = overridesRoot ?: return false
                 for (part in parts.dropLast(1)) {
-                    dir = dir.findFile(part)?.takeIf { it.isDirectory } ?: dir.createDirectory(part) ?: return false
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory }
+                        ?: dir.createDirectory(part)
+                        ?: return false
                 }
                 val name = parts.last()
-                val file = dir.findFile(name)?.takeIf { it.isFile } ?: dir.createFile("application/octet-stream", name) ?: return false
+                val file = dir.findFile(name)?.takeIf { it.isFile }
+                    ?: dir.createFile("application/octet-stream", name)
+                    ?: return false
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
-                contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) } ?: return false
+                contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) }
+                    ?: return false
                 true
-            } catch (e: Exception) { Log.e(TAG, "Overrides write failed: $path", e); false }
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides write failed: $path", e)
+                false
+            }
         }
 
         @JavascriptInterface
@@ -872,7 +951,9 @@ class MainActivity : AppCompatActivity() {
             return try {
                 var dir = overridesRoot ?: return false
                 for (part in safeParts(path)) {
-                    dir = dir.findFile(part)?.takeIf { it.isDirectory } ?: dir.createDirectory(part) ?: return false
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory }
+                        ?: dir.createDirectory(part)
+                        ?: return false
                 }
                 true
             } catch (e: Exception) { false }
@@ -899,5 +980,4 @@ class MainActivity : AppCompatActivity() {
             return current
         }
     }
-
 }
