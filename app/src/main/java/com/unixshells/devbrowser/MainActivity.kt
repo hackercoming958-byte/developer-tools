@@ -211,7 +211,6 @@ class MainActivity : AppCompatActivity() {
         tabManager = TabManager(
             context = this,
             onTabChanged = { tab ->
-                // Swap the WebView shown in the browser container
                 browserContainer.removeAllViews()
                 (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
                 browserContainer.addView(
@@ -239,7 +238,6 @@ class MainActivity : AppCompatActivity() {
         callback: ValueCallback<Array<Uri>>,
         params: WebChromeClient.FileChooserParams
     ): Boolean {
-        // Cancel any stale request before starting a new picker.
         pendingFilePathCallback?.onReceiveValue(null)
         pendingFilePathCallback = callback
         return try {
@@ -348,7 +346,6 @@ class MainActivity : AppCompatActivity() {
             } else false
         }
 
-        // Update desktop mode button state
         updateDesktopToggleIcon()
     }
 
@@ -467,11 +464,8 @@ class MainActivity : AppCompatActivity() {
 
         val cdpPort = prefs.getInt("cdp_http_port", CDP_HTTP_PORT)
 
-        // Discover the browser WebView's page ID from CDP /json endpoint
-        // Both HTTP and WS go through the same port (the Unix socket handles both)
         Thread {
             try {
-                // Small delay to ensure the page is registered with CDP
                 Thread.sleep(500)
 
                 val conn = java.net.URL("http://127.0.0.1:$cdpPort/json").openConnection()
@@ -483,14 +477,12 @@ class MainActivity : AppCompatActivity() {
 
                 Log.d(TAG, "CDP /json response: $json")
 
-                // Parse page entries
                 val idMatch = Regex(""""id"\s*:\s*"([^"]+)"""").findAll(json)
                 val urlMatch = Regex(""""url"\s*:\s*"([^"]+)"""").findAll(json)
 
                 val ids = idMatch.map { it.groupValues[1] }.toList()
                 val urls = urlMatch.map { it.groupValues[1] }.toList()
 
-                // Pick the page that isn't our devtools page
                 var pageId = ids.firstOrNull() ?: ""
                 for (i in ids.indices) {
                     if (i < urls.size && !urls[i].contains("devtools_app") && !urls[i].contains("9224")) {
@@ -539,10 +531,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendInspectCommand() {
         if (!isDevToolsVisible) showDevTools()
-        // Activate element picker via CDP — send Overlay.setInspectMode
         devtoolsWebView.evaluateJavascript("""
             (function() {
-                // Trigger the inspect element mode in DevTools
                 if (window.InspectorFrontendHost) {
                     window.InspectorFrontendHost.enterInspectElementMode();
                 }
@@ -634,7 +624,6 @@ class MainActivity : AppCompatActivity() {
             tabContainer.addView(tabView, params)
         }
 
-        // Add "+" button
         val addBtn = TextView(this).apply {
             text = "+"
             textSize = 18f
@@ -687,7 +676,6 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(
             "(function() { return document.documentElement.outerHTML; })();"
         ) { html ->
-            // html comes back as a JSON-encoded string
             val decoded = html
                 ?.removeSurrounding("\"")
                 ?.replace("\\n", "\n")
@@ -738,8 +726,6 @@ class MainActivity : AppCompatActivity() {
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menuInflater.inflate(R.menu.main_menu, popup.menu)
-        // Native fallback: DevTools' hosted frontend may not route addFileSystem
-        // to the Android bridge. This entry opens the Android SAF picker directly.
         popup.menu.add(0, 0x484D, 0, "Choose Overrides Folder")
 
         popup.setOnMenuItemClickListener { item ->
@@ -830,7 +816,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Apply settings that may have changed
         applySettings()
     }
 
