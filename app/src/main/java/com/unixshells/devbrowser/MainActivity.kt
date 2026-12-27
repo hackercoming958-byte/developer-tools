@@ -851,9 +851,12 @@ class MainActivity : AppCompatActivity() {
             val root = overridesRoot ?: return null
             val uri = Uri.parse(rawUrl)
             if (uri.scheme != "http" && uri.scheme != "https") return null
-            val host = uri.host ?: return null
+            val host = uri.authority?.lowercase() ?: uri.host?.lowercase() ?: return null
 
             val pathParts = uri.pathSegments
+            if (pathParts.any { it == "." || it == ".." || it.contains("/") || it.contains("\\") }) {
+                return null
+            }
             val relativeParts = listOf(host) + if (pathParts.isEmpty()) {
                 listOf("index.html")
             } else {
