@@ -141,11 +141,11 @@ class DevToolsServer(
                     const bridge = getBridge();
                     if (!bridge) return null;
                     try {
-                        if (typeof bridge.readFile === 'function') {
-                            return bridge.readFile(path);
-                        }
                         if (typeof bridge.readText === 'function') {
                             return bridge.readText(path);
+                        }
+                        if (typeof bridge.readFile === 'function') {
+                            return bridge.readFile(path);
                         }
                     } catch (e) {
                         console.warn('Overrides read failed:', e);
@@ -157,6 +157,9 @@ class DevToolsServer(
                     const bridge = getBridge();
                     if (!bridge) return false;
                     try {
+                        if (typeof bridge.writeText === 'function') {
+                            return Boolean(bridge.writeText(path, content));
+                        }
                         if (typeof bridge.writeFile === 'function') {
                             return Boolean(bridge.writeFile(path, content));
                         }
@@ -440,8 +443,9 @@ class DevToolsServer(
                     const applyBtn = document.getElementById(BRIDGE_ID + '-apply');
                     if (applyBtn) {
                         applyBtn.onclick = function() {
-                            saveActiveFile();
-                            notifyOverridesReload(true);
+                            if (saveActiveFile()) {
+                                notifyOverridesReload(true);
+                            }
                         };
                     }
                 }
@@ -521,20 +525,31 @@ class DevToolsServer(
                     refreshOverridesState(folderName);
                 };
 
-                // Track selected URLs & intercept "Override content" clicks
+                // Track selected URLs & intercept "Override content" clicks.
+                // composedPath also sees controls rendered inside DevTools shadow roots.
                 document.addEventListener('click', function(ev) {
-                    const target = ev.target && ev.target.closest
-                        ? ev.target.closest('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]')
-                        : null;
+                    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+                    const elements = path.filter(function(node) { return node && node.nodeType === 1; });
+                    const target = elements.find(function(node) {
+                        return node.matches && node.matches('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]');
+                    }) || (ev.target && ev.target.closest ? ev.target.closest('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]') : null);
                     if (!target) return;
 
-                    const label = (target.textContent || target.getAttribute('aria-label') || '').trim().toLowerCase();
-
-                    // Track URL if visible
-                    const maybeUrl = target.getAttribute('title') || target.getAttribute('aria-label') || '';
-                    if (/^https?:\/\//i.test(maybeUrl)) {
-                        state.lastSelectedUrl = maybeUrl;
+                    // Look through the clicked DevTools item and its ancestors for a resource URL.
+                    for (let i = 0; i < elements.length; i++) {
+                        const node = elements[i];
+                        const candidates = ['data-url', 'data-href', 'href', 'title', 'aria-label'];
+                        for (let j = 0; j < candidates.length; j++) {
+                            const value = node.getAttribute && node.getAttribute(candidates[j]);
+                            if (value && /^https?:\/\//i.test(value)) {
+                                state.lastSelectedUrl = value;
+                                break;
+                            }
+                        }
+                        if (state.lastSelectedUrl) break;
                     }
+
+                    const label = (target.textContent || target.getAttribute('aria-label') || '').trim().toLowerCase();
 
                     if (label.includes('override content')) {
                         ev.preventDefault();
@@ -572,7 +587,7 @@ class DevToolsServer(
                     } else if (key === 'r' && ev.shiftKey) {
                         ev.preventDefault();
                         ev.stopPropagation();
-                        saveActiveFile();
+                        if (state.activeFilePath && !saveActiveFile()) return;
                         notifyOverridesReload(true);
                     }
                 }, true);
