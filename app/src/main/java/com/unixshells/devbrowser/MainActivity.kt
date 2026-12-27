@@ -67,39 +67,39 @@ class MainActivity : AppCompatActivity() {
 
     // WebView file chooser: only one Android picker can be active at a time.
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
-    private var overridesRoot: DocumentFile? = null
+    @Volatile private var overridesRoot: DocumentFile? = null
+    @Volatile private var overridesEnabled: Boolean = false
     private val overridesFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == RESULT_OK) {
-            val uri = result.data?.data
-            if (uri != null) {
-                try {
-                    val requestedFlags =
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    val grantedFlags = result.data?.flags?.and(requestedFlags)?.takeIf { it != 0 }
-                        ?: requestedFlags
-                    contentResolver.takePersistableUriPermission(uri, grantedFlags)
-
-                    // Persist the tree URI so it survives app restarts.
-                    prefs.edit().putString(PREF_OVERRIDES_TREE_URI, uri.toString()).apply()
-                    overridesRoot = DocumentFile.fromTreeUri(this, uri)
-
-                    val folderName = overridesRoot?.name ?: "Selected folder"
-                    Log.i(TAG, "Overrides folder permission granted and saved: $uri")
-                    Toast.makeText(this, "Folder access granted: $folderName", Toast.LENGTH_LONG).show()
-                    notifyDevToolsOverridesReady()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Overrides folder permission failed", e)
-                    Toast.makeText(this, "Folder permission failed: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            } else {
-                Log.w(TAG, "Folder picker returned no URI")
-                Toast.makeText(this, "No folder was selected", Toast.LENGTH_SHORT).show()
-            }
-        } else {
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) {
             Log.i(TAG, "Overrides folder selection cancelled")
             Toast.makeText(this, "Folder access was not granted", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+
+        try {
+            val permissionFlags =
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            contentResolver.takePersistableUriPermission(uri, permissionFlags)
+
+            val selectedRoot = DocumentFile.fromTreeUri(this, uri)
+            if (selectedRoot == null || !selectedRoot.exists() || !selectedRoot.isDirectory) {
+                throw IllegalStateException("The selected location is not an accessible folder")
+            }
+
+            overridesRoot = selectedRoot
+            prefs.edit().putString(PREF_OVERRIDES_TREE_URI, uri.toString()).apply()
+            Log.i(TAG, "Overrides folder permission granted and saved: $uri")
+            Toast.makeText(
+                this,
+                "Folder access granted: ${selectedRoot.name ?: "Selected folder"}",
+                Toast.LENGTH_LONG
+            ).show()
+            notifyDevToolsOverridesReady()
+        } catch (e: Exception) {
+            Log.e(TAG, "Overrides folder permission failed", e)
+            Toast.makeText(this, "Folder permission failed: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
     private val fileChooserLauncher = registerForActivityResult(
@@ -228,7 +228,8 @@ class MainActivity : AppCompatActivity() {
             onPageStarted = { url -> urlBar.setText(url) },
             onPageFinished = { url -> urlBar.setText(url) },
             onTitleChanged = { _ -> updateTabStrip() },
-            onShowFileChooser = { callback, params -> showWebFileChooser(callback, params) }
+            onShowFileChooser = { callback, params -> showWebFileChooser(callback, params) },
+            getOverrideResponse = { url -> overrideResponseForUrl(url) }
         )
 
         tabManager.updateDesktopMode(prefs.getBoolean("desktop_mode_default", true))
@@ -840,18 +841,65 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Resolve a site resource to the matching file in the selected Overrides tree.
+     * Expected layout: <selected folder>/<host>/<URL path>.
+     */
+    private fun overrideResponseForUrl(rawUrl: String): WebResourceResponse? {
+        if (!overridesEnabled) return null
+        return try {
+            val root = overridesRoot ?: return null
+            val uri = Uri.parse(rawUrl)
+            if (uri.scheme != "http" && uri.scheme != "https") return null
+            val host = uri.host ?: return null
+
+            val pathParts = uri.pathSegments
+            val relativeParts = listOf(host) + if (pathParts.isEmpty()) {
+                listOf("index.html")
+            } else {
+                pathParts
+            }
+
+            var document = root
+            for (part in relativeParts) {
+                document = document.findFile(part) ?: return null
+            }
+            if (!document.isFile) return null
+
+            val fileName = document.name ?: relativeParts.last()
+            val mimeType = when (fileName.substringAfterLast('.', "").lowercase()) {
+                "html", "htm" -> "text/html"
+                "css" -> "text/css"
+                "js", "mjs" -> "application/javascript"
+                "json", "map" -> "application/json"
+                "svg" -> "image/svg+xml"
+                "txt" -> "text/plain"
+                "xml" -> "application/xml"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "gif" -> "image/gif"
+                "webp" -> "image/webp"
+                "woff" -> "font/woff"
+                "woff2" -> "font/woff2"
+                else -> "application/octet-stream"
+            }
+            val textLike = mimeType.startsWith("text/") ||
+                mimeType.contains("javascript") || mimeType.contains("json") ||
+                mimeType.contains("xml") || mimeType.contains("svg")
+            val input = contentResolver.openInputStream(document.uri) ?: return null
+            Log.d(TAG, "Serving Overrides resource: $rawUrl -> ${relativeParts.joinToString("/")}")
+            WebResourceResponse(mimeType, if (textLike) "UTF-8" else null, input)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not resolve Overrides resource: $rawUrl", e)
+            null
+        }
+    }
+
     private fun openOverridesFolderPicker() {
         runOnUiThread {
             try {
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                    addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                    )
-                }
-                Log.i(TAG, "Launching Android document-tree picker for Overrides")
-                overridesFolderLauncher.launch(intent)
+                Log.i(TAG, "Launching Android SAF OpenDocumentTree picker for Overrides")
+                overridesFolderLauncher.launch(null)
             } catch (error: Exception) {
                 Log.e(TAG, "Unable to launch Overrides folder picker", error)
                 Toast.makeText(this, "Cannot open folder picker: ${error.message}", Toast.LENGTH_LONG).show()
@@ -886,6 +934,68 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             return out.toString()
+        }
+
+        // Text APIs are used by the DevTools editor. Keep the Base64 APIs below
+        // for compatibility with callers that explicitly need binary-safe transfer.
+        @JavascriptInterface
+        fun readText(path: String): String {
+            return try {
+                val file = resolve(path) ?: return ""
+                contentResolver.openInputStream(file.uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: ""
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides text read failed: $path", e)
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun writeText(path: String, text: String): Boolean {
+            return try {
+                val parts = safeParts(path)
+                if (parts.isEmpty()) return false
+                var dir = overridesRoot ?: return false
+                for (part in parts.dropLast(1)) {
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory }
+                        ?: dir.createDirectory(part)
+                        ?: return false
+                }
+                val name = parts.last()
+                val mime = when (name.substringAfterLast('.', "").lowercase()) {
+                    "html", "htm" -> "text/html"
+                    "css" -> "text/css"
+                    "js", "mjs" -> "application/javascript"
+                    "json", "map" -> "application/json"
+                    "xml" -> "application/xml"
+                    else -> "text/plain"
+                }
+                val file = dir.findFile(name)?.takeIf { it.isFile }
+                    ?: dir.createFile(mime, name)
+                    ?: return false
+                contentResolver.openOutputStream(file.uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use {
+                    it.write(text)
+                } ?: return false
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides text write failed: $path", e)
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun setOverridesEnabled(enabled: Boolean) {
+            overridesEnabled = enabled
+            Log.i(TAG, "Overrides enabled: $enabled")
+        }
+
+        @JavascriptInterface
+        fun reloadWithOverrides(enabled: Boolean) {
+            overridesEnabled = enabled
+            runOnUiThread {
+                tabManager.activeTab?.webView?.reload()
+            }
         }
 
         @JavascriptInterface
