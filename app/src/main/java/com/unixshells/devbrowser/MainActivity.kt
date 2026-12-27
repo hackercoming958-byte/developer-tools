@@ -21,8 +21,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.webkit.*
+import androidx.documentfile.provider.DocumentFile
+import android.provider.DocumentsContract
+import android.util.Base64
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.PopupMenu
 import android.util.Log
 import java.net.URLEncoder
@@ -34,6 +38,7 @@ class MainActivity : AppCompatActivity() {
         private const val CDP_HTTP_PORT = 9222
         private const val CDP_WS_PORT = 9223
         private const val DEVTOOLS_PORT = 9224
+        private const val PREF_OVERRIDES_TREE_URI = "overrides_tree_uri"
     }
 
     // Views
@@ -60,6 +65,53 @@ class MainActivity : AppCompatActivity() {
     private var dockMode = DockMode.BOTTOM
     private lateinit var prefs: SharedPreferences
 
+    // WebView file chooser: only one Android picker can be active at a time.
+    private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var overridesRoot: DocumentFile? = null
+    private val overridesFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val uri = result.data?.data
+            if (uri != null) {
+                try {
+                    val requestedFlags =
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    val grantedFlags = result.data?.flags?.and(requestedFlags)?.takeIf { it != 0 }
+                        ?: requestedFlags
+                    contentResolver.takePersistableUriPermission(uri, grantedFlags)
+
+                    // Persist the tree URI so it survives app restarts.
+                    prefs.edit().putString(PREF_OVERRIDES_TREE_URI, uri.toString()).apply()
+                    overridesRoot = DocumentFile.fromTreeUri(this, uri)
+
+                    val folderName = overridesRoot?.name ?: "Selected folder"
+                    Log.i(TAG, "Overrides folder permission granted and saved: $uri")
+                    Toast.makeText(this, "Folder access granted: $folderName", Toast.LENGTH_LONG).show()
+                    notifyDevToolsOverridesReady()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Overrides folder permission failed", e)
+                    Toast.makeText(this, "Folder permission failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Log.w(TAG, "Folder picker returned no URI")
+                Toast.makeText(this, "No folder was selected", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Log.i(TAG, "Overrides folder selection cancelled")
+            Toast.makeText(this, "Folder access was not granted", Toast.LENGTH_SHORT).show()
+        }
+    }
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingFilePathCallback
+        pendingFilePathCallback = null
+        callback?.onReceiveValue(
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        )
+    }
+
     enum class DockMode { BOTTOM, RIGHT }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -68,6 +120,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences("devbrowser_settings", Context.MODE_PRIVATE)
+        restoreOverridesRoot()
 
         findViews()
         setupWindowInsets()
@@ -85,6 +138,48 @@ class MainActivity : AppCompatActivity() {
         // Create first tab
         val intentUrl = intent?.dataString
         tabManager.createTab(intentUrl ?: "https://www.google.com")
+    }
+
+    private fun restoreOverridesRoot() {
+        val savedUriString = prefs.getString(PREF_OVERRIDES_TREE_URI, null) ?: return
+        try {
+            val savedUri = Uri.parse(savedUriString)
+            val hasPermission = contentResolver.persistedUriPermissions.any {
+                it.uri == savedUri && (it.isReadPermission || it.isWritePermission)
+            }
+            if (hasPermission) {
+                val root = DocumentFile.fromTreeUri(this, savedUri)
+                if (root != null && root.exists() && root.isDirectory) {
+                    overridesRoot = root
+                    Log.i(TAG, "Restored Overrides folder: ${root.name} ($savedUri)")
+                    return
+                }
+            }
+            Log.w(TAG, "Saved Overrides folder permission is no longer valid, clearing preference")
+            prefs.edit().remove(PREF_OVERRIDES_TREE_URI).apply()
+            overridesRoot = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to restore Overrides folder", e)
+            prefs.edit().remove(PREF_OVERRIDES_TREE_URI).apply()
+            overridesRoot = null
+        }
+    }
+
+    private fun notifyDevToolsOverridesReady() {
+        val folderNameJson = org.json.JSONObject.quote(overridesRoot?.name ?: "")
+        val hasFolder = overridesRoot != null
+        val js = """
+            (function() {
+                window.__androidOverridesHasFolder = $hasFolder;
+                window.__androidOverridesFolderName = $folderNameJson;
+                if (typeof window.__androidOverridesFolderReady === 'function') {
+                    window.__androidOverridesFolderReady($folderNameJson);
+                }
+            })();
+        """.trimIndent()
+        devtoolsWebView.post {
+            devtoolsWebView.evaluateJavascript(js, null)
+        }
     }
 
     private fun setupWindowInsets() {
@@ -116,7 +211,6 @@ class MainActivity : AppCompatActivity() {
         tabManager = TabManager(
             context = this,
             onTabChanged = { tab ->
-                // Swap the WebView shown in the browser container
                 browserContainer.removeAllViews()
                 (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
                 browserContainer.addView(
@@ -133,10 +227,28 @@ class MainActivity : AppCompatActivity() {
             onTabListChanged = { updateTabStrip() },
             onPageStarted = { url -> urlBar.setText(url) },
             onPageFinished = { url -> urlBar.setText(url) },
-            onTitleChanged = { _ -> updateTabStrip() }
+            onTitleChanged = { _ -> updateTabStrip() },
+            onShowFileChooser = { callback, params -> showWebFileChooser(callback, params) }
         )
 
         tabManager.updateDesktopMode(prefs.getBoolean("desktop_mode_default", true))
+    }
+
+    private fun showWebFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams
+    ): Boolean {
+        pendingFilePathCallback?.onReceiveValue(null)
+        pendingFilePathCallback = callback
+        return try {
+            fileChooserLauncher.launch(params.createIntent())
+            true
+        } catch (error: Exception) {
+            pendingFilePathCallback = null
+            callback.onReceiveValue(null)
+            Log.e(TAG, "Unable to open file picker", error)
+            false
+        }
     }
 
     private fun setupDownloadListener(webView: WebView) {
@@ -186,9 +298,13 @@ class MainActivity : AppCompatActivity() {
             ): Boolean = false
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (overridesRoot != null) {
+                    notifyDevToolsOverridesReady()
+                }
             }
         }
 
+        devtoolsWebView.addJavascriptInterface(OverridesBridge(), "AndroidOverrides")
         devtoolsWebView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
                 Log.d(TAG, "DevTools: ${consoleMessage.message()}")
@@ -230,7 +346,6 @@ class MainActivity : AppCompatActivity() {
             } else false
         }
 
-        // Update desktop mode button state
         updateDesktopToggleIcon()
     }
 
@@ -349,11 +464,8 @@ class MainActivity : AppCompatActivity() {
 
         val cdpPort = prefs.getInt("cdp_http_port", CDP_HTTP_PORT)
 
-        // Discover the browser WebView's page ID from CDP /json endpoint
-        // Both HTTP and WS go through the same port (the Unix socket handles both)
         Thread {
             try {
-                // Small delay to ensure the page is registered with CDP
                 Thread.sleep(500)
 
                 val conn = java.net.URL("http://127.0.0.1:$cdpPort/json").openConnection()
@@ -365,14 +477,12 @@ class MainActivity : AppCompatActivity() {
 
                 Log.d(TAG, "CDP /json response: $json")
 
-                // Parse page entries
                 val idMatch = Regex(""""id"\s*:\s*"([^"]+)"""").findAll(json)
                 val urlMatch = Regex(""""url"\s*:\s*"([^"]+)"""").findAll(json)
 
                 val ids = idMatch.map { it.groupValues[1] }.toList()
                 val urls = urlMatch.map { it.groupValues[1] }.toList()
 
-                // Pick the page that isn't our devtools page
                 var pageId = ids.firstOrNull() ?: ""
                 for (i in ids.indices) {
                     if (i < urls.size && !urls[i].contains("devtools_app") && !urls[i].contains("9224")) {
@@ -419,17 +529,10 @@ class MainActivity : AppCompatActivity() {
         isDevToolsVisible = false
     }
 
-    /**
-     * Hides DevTools panels that don't work with WebView's CDP implementation.
-     * Runs after the DevTools frontend has loaded. Uses MutationObserver to
-     * catch panels registered after initial load.
-     */
     private fun sendInspectCommand() {
         if (!isDevToolsVisible) showDevTools()
-        // Activate element picker via CDP — send Overlay.setInspectMode
         devtoolsWebView.evaluateJavascript("""
             (function() {
-                // Trigger the inspect element mode in DevTools
                 if (window.InspectorFrontendHost) {
                     window.InspectorFrontendHost.enterInspectElementMode();
                 }
@@ -521,7 +624,6 @@ class MainActivity : AppCompatActivity() {
             tabContainer.addView(tabView, params)
         }
 
-        // Add "+" button
         val addBtn = TextView(this).apply {
             text = "+"
             textSize = 18f
@@ -574,14 +676,13 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(
             "(function() { return document.documentElement.outerHTML; })();"
         ) { html ->
-            // html comes back as a JSON-encoded string
             val decoded = html
                 ?.removeSurrounding("\"")
                 ?.replace("\\n", "\n")
                 ?.replace("\\t", "\t")
                 ?.replace("\\\"", "\"")
                 ?.replace("\\/", "/")
-                ?.replace("\\\\", "\\")
+                ?.replace("\\", "\\")
 
             if (decoded != null) {
                 val sourceTab = tabManager.createTab("about:blank")
@@ -625,9 +726,14 @@ class MainActivity : AppCompatActivity() {
     private fun showMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menuInflater.inflate(R.menu.main_menu, popup.menu)
+        popup.menu.add(0, 0x484D, 0, "Choose Overrides Folder")
 
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                0x484D -> {
+                    openOverridesFolderPicker()
+                    true
+                }
                 R.id.menu_new_tab -> {
                     tabManager.createTab("about:blank")
                     if (!isTabStripVisible) toggleTabStrip()
@@ -710,7 +816,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Apply settings that may have changed
         applySettings()
     }
 
@@ -732,6 +837,132 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         intent?.dataString?.let { url ->
             tabManager.createTab(url)
+        }
+    }
+
+    private fun openOverridesFolderPicker() {
+        runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    )
+                }
+                Log.i(TAG, "Launching Android document-tree picker for Overrides")
+                overridesFolderLauncher.launch(intent)
+            } catch (error: Exception) {
+                Log.e(TAG, "Unable to launch Overrides folder picker", error)
+                Toast.makeText(this, "Cannot open folder picker: ${error.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    inner class OverridesBridge {
+        @JavascriptInterface
+        fun chooseFolder() {
+            openOverridesFolderPicker()
+        }
+
+        @JavascriptInterface
+        fun hasFolder(): Boolean = overridesRoot != null
+
+        @JavascriptInterface
+        fun getFolderName(): String = overridesRoot?.name ?: ""
+
+        @JavascriptInterface
+        fun getFolderUri(): String = prefs.getString(PREF_OVERRIDES_TREE_URI, "") ?: ""
+
+        @JavascriptInterface
+        fun list(path: String): String {
+            val dir = resolve(path) ?: return "[]"
+            val out = org.json.JSONArray()
+            dir.listFiles().forEach {
+                out.put(
+                    org.json.JSONObject()
+                        .put("name", it.name ?: "")
+                        .put("directory", it.isDirectory)
+                )
+            }
+            return out.toString()
+        }
+
+        @JavascriptInterface
+        fun readFile(path: String): String {
+            return try {
+                val file = resolve(path) ?: return ""
+                contentResolver.openInputStream(file.uri)?.use {
+                    Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
+                } ?: ""
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides read failed: $path", e)
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun writeFile(path: String, base64: String): Boolean {
+            return try {
+                val parts = safeParts(path)
+                if (parts.isEmpty()) return false
+                var dir = overridesRoot ?: return false
+                for (part in parts.dropLast(1)) {
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory }
+                        ?: dir.createDirectory(part)
+                        ?: return false
+                }
+                val name = parts.last()
+                val file = dir.findFile(name)?.takeIf { it.isFile }
+                    ?: dir.createFile("application/octet-stream", name)
+                    ?: return false
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                contentResolver.openOutputStream(file.uri, "wt")?.use { it.write(bytes) }
+                    ?: return false
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Overrides write failed: $path", e)
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteFile(path: String): Boolean {
+            return try { resolve(path)?.delete() ?: false } catch (e: Exception) { false }
+        }
+
+        @JavascriptInterface
+        fun createDirectory(path: String): Boolean {
+            return try {
+                var dir = overridesRoot ?: return false
+                for (part in safeParts(path)) {
+                    dir = dir.findFile(part)?.takeIf { it.isDirectory }
+                        ?: dir.createDirectory(part)
+                        ?: return false
+                }
+                true
+            } catch (e: Exception) { false }
+        }
+
+        @JavascriptInterface
+        fun renameFile(path: String, newName: String): Boolean {
+            return try {
+                if (newName.isBlank() || newName.contains("/") || newName.contains("\\")) return false
+                val file = resolve(path) ?: return false
+                DocumentsContract.renameDocument(contentResolver, file.uri, newName) != null
+            } catch (e: Exception) { false }
+        }
+
+        private fun safeParts(path: String): List<String> {
+            val parts = path.replace('\\', '/').split('/').filter { it.isNotBlank() }
+            require(parts.none { it == "." || it == ".." })
+            return parts
+        }
+
+        private fun resolve(path: String): DocumentFile? {
+            var current = overridesRoot ?: return null
+            for (part in safeParts(path)) current = current.findFile(part) ?: return null
+            return current
         }
     }
 }
