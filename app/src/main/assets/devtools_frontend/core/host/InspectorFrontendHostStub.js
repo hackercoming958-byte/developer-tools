@@ -182,13 +182,74 @@ export class InspectorFrontendHostStub {
     this.events.dispatchEventToListeners(Events.FileSystemsLoaded, []);
   }
   addFileSystem(_type) {
-    // Android's Storage Access Framework is the only operation needed here:
-    // opening the system picker lets the user grant access to one chosen folder.
     if (!window.AndroidOverrides || typeof window.AndroidOverrides.chooseFolder !== "function") {
-      console.error("Android folder picker bridge is unavailable.");
       Common.Console.Console.instance().error("Android folder access is unavailable.");
       return;
     }
+
+    // Android calls this callback after the user grants the SAF tree permission.
+    // Keep the callback in the DevTools WebView (the same WebView that owns this stub).
+    window.__androidOverridesFolderReady = () => {
+      const requestFileSystem = window.webkitRequestFileSystem || window.requestFileSystem;
+      if (typeof requestFileSystem !== "function") {
+        console.error("Overrides: WebView filesystem API is unavailable.");
+        Common.Console.Console.instance().error("Overrides storage is unavailable in this WebView.");
+        return;
+      }
+
+      requestFileSystem.call(window, window.TEMPORARY, 64 * 1024 * 1024, async (fs) => {
+        try {
+          this.#fileSystem = fs;
+
+          const importDirectory = async (relativePath) => {
+            let entries = [];
+            try {
+              entries = JSON.parse(window.AndroidOverrides.list(relativePath));
+            } catch (error) {
+              console.error("Overrides: unable to list Android folder", relativePath, error);
+              return;
+            }
+
+            for (const item of entries) {
+              const childPath = relativePath ? relativePath + "/" + item.name : item.name;
+              if (item.directory) {
+                await new Promise((resolve, reject) =>
+                  fs.root.getDirectory(childPath, { create: true }, resolve, reject));
+                await importDirectory(childPath);
+              } else {
+                const encoded = window.AndroidOverrides.readFile(childPath);
+                if (!encoded) continue;
+                const entry = await new Promise((resolve, reject) =>
+                  fs.root.getFile(childPath, { create: true }, resolve, reject));
+                const blob = await (await fetch("data:application/octet-stream;base64," + encoded)).blob();
+                await new Promise((resolve, reject) => entry.createWriter((writer) => {
+                  writer.onerror = reject;
+                  writer.onwriteend = resolve;
+                  writer.write(blob);
+                }, reject));
+              }
+            }
+          };
+
+          await importDirectory("");
+          const fileSystem = {
+            fileSystemName: "Android Overrides",
+            fileSystemPath: OVERRIDES_FILE_SYSTEM_PATH,
+            rootURL: "filesystem:devtools://devtools/isolated/",
+            type: "overrides"
+          };
+          this.events.dispatchEventToListeners(Events.FileSystemAdded, { fileSystem });
+          console.info("Android Overrides folder loaded.");
+        } catch (error) {
+          console.error("Overrides: failed to load selected Android folder", error);
+          Common.Console.Console.instance().error("Unable to load the selected Overrides folder.");
+        }
+      }, (error) => {
+        console.error("Overrides: unable to create WebView filesystem mirror", error);
+        Common.Console.Console.instance().error("Unable to initialize Overrides storage.");
+      });
+    };
+
     console.info("Requesting Android folder access for Overrides.");
     try {
       window.AndroidOverrides.chooseFolder();
