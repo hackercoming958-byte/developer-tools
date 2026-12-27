@@ -3,14 +3,14 @@ package com.unixshells.devbrowser
 import android.content.Context
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
-import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 /**
  * Local HTTP server that serves the Chrome DevTools frontend files
  * from the app's assets directory, and injects the Android SAF Overrides
- * bridge script so Sources > Overrides folder selection works inside WebView.
+ * bridge script so Sources > Overrides folder selection, tree browsing,
+ * file editing, saving (Ctrl+S), and reload overrides (Ctrl+Shift+R) work.
  */
 class DevToolsServer(
     private val context: Context,
@@ -50,7 +50,7 @@ class DevToolsServer(
     }
 
     private fun serveBundled(uri: String, @Suppress("UNUSED_PARAMETER") session: IHTTPSession): Response {
-        val assetPath = "$DEVTOOLS_ASSETS_PATH${uri}"
+        val assetPath = "$" + "{DEVTOOLS_ASSETS_PATH}" + "$" + "{uri}"
 
         return try {
             val mimeType = getMimeType(uri)
@@ -64,7 +64,7 @@ class DevToolsServer(
             }
         } catch (e: IOException) {
             try {
-                val html = context.assets.open("$assetPath/index.html")
+                val html = context.assets.open("$" + "{assetPath}/index.html")
                     .bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                 val injected = injectOverridesBridge(html)
                 newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", injected)
@@ -101,8 +101,15 @@ class DevToolsServer(
                 window.__devbrowserOverridesInstalled = true;
 
                 const BRIDGE_ID = 'devbrowser-overrides-bar';
-                let currentFolderName = '';
-                let currentEntries = [];
+                const state = {
+                    hasFolder: false,
+                    folderName: '',
+                    expandedDirs: new Set(['']),
+                    activeFilePath: '',
+                    activeFileContent: '',
+                    lastSelectedUrl: '',
+                    overridesEnabled: false
+                };
 
                 function getBridge() {
                     return window.AndroidOverrides || null;
@@ -130,6 +137,77 @@ class DevToolsServer(
                     }
                 }
 
+                function safeReadFile(path) {
+                    const bridge = getBridge();
+                    if (!bridge) return null;
+                    try {
+                        if (typeof bridge.readFile === 'function') {
+                            return bridge.readFile(path);
+                        }
+                        if (typeof bridge.readText === 'function') {
+                            return bridge.readText(path);
+                        }
+                    } catch (e) {
+                        console.warn('Overrides read failed:', e);
+                    }
+                    return null;
+                }
+
+                function safeWriteFile(path, content) {
+                    const bridge = getBridge();
+                    if (!bridge) return false;
+                    try {
+                        if (typeof bridge.writeFile === 'function') {
+                            return Boolean(bridge.writeFile(path, content));
+                        }
+                        if (typeof bridge.saveFile === 'function') {
+                            return Boolean(bridge.saveFile(path, content));
+                        }
+                    } catch (e) {
+                        console.warn('Overrides write failed:', e);
+                    }
+                    return false;
+                }
+
+                function notifyOverridesReload(forceOverride) {
+                    const bridge = getBridge();
+                    state.overridesEnabled = Boolean(forceOverride);
+                    try {
+                        if (bridge && typeof bridge.setOverridesEnabled === 'function') {
+                            bridge.setOverridesEnabled(state.overridesEnabled);
+                        }
+                        if (bridge && typeof bridge.reloadWithOverrides === 'function') {
+                            bridge.reloadWithOverrides(state.overridesEnabled);
+                        }
+                    } catch (e) {
+                        console.warn('Overrides reload notify failed:', e);
+                    }
+                }
+
+                function urlToOverrideRelativePath(rawUrl) {
+                    try {
+                        const u = new URL(rawUrl);
+                        const cleanPath = (u.pathname || '/').replace(/^\/+/, '') || 'index.html';
+                        const safeHost = u.host.replace(/[^a-zA-Z0-9._-]/g, '_');
+                        return safeHost + '/' + cleanPath;
+                    } catch (e) {
+                        return String(rawUrl || 'override_file').replace(/[^a-zA-Z0-9._-\/]/g, '_');
+                    }
+                }
+
+                function hideNativeSelectFolderButtons() {
+                    if (!state.hasFolder) return;
+                    const candidates = document.querySelectorAll('button,[role="button"],.add-folder-button,x-link,label');
+                    candidates.forEach(function(el) {
+                        if (el.closest && el.closest('#' + BRIDGE_ID)) return;
+                        const text = (el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if (text === 'select folder' || text === 'add folder' || text.includes('select folder')) {
+                            el.style.setProperty('display', 'none', 'important');
+                            el.setAttribute('data-devbrowser-hidden', '1');
+                        }
+                    });
+                }
+
                 function hookInspectorHost() {
                     const host = window.InspectorFrontendHost;
                     if (!host || host.__devbrowserHooked) return;
@@ -140,92 +218,301 @@ class DevToolsServer(
                         : null;
 
                     host.addFileSystem = function(type) {
+                        if (state.hasFolder) {
+                            refreshOverridesState(state.folderName);
+                            return;
+                        }
                         if (triggerChooseFolder()) return;
                         if (origAddFileSystem) return origAddFileSystem(type);
                     };
+
+                    const origEvents = host.events;
+                    if (origEvents && typeof origEvents.addEventListener === 'function') {
+                        try {
+                            origEvents.addEventListener('fileSystemsLoaded', function() {
+                                hideNativeSelectFolderButtons();
+                            });
+                        } catch (_) {}
+                    }
                 }
 
                 function ensureUiBar() {
-                    if (document.getElementById(BRIDGE_ID)) return;
                     if (!document.body) return;
 
-                    const bar = document.createElement('div');
-                    bar.id = BRIDGE_ID;
-                    bar.style.cssText = [
-                        'position:fixed',
-                        'right:10px',
-                        'bottom:10px',
-                        'z-index:2147483647',
-                        'background:#1e1e2e',
-                        'color:#cdd6f4',
-                        'border:1px solid #45475a',
-                        'border-radius:6px',
-                        'padding:6px 10px',
-                        'font-family:system-ui,-apple-system,sans-serif',
-                        'font-size:12px',
-                        'display:flex',
-                        'align-items:center',
-                        'gap:8px',
-                        'box-shadow:0 4px 14px rgba(0,0,0,0.45)'
-                    ].join(';');
+                    let bar = document.getElementById(BRIDGE_ID);
+                    if (!bar) {
+                        bar = document.createElement('div');
+                        bar.id = BRIDGE_ID;
+                        bar.style.cssText = [
+                            'position:fixed',
+                            'right:10px',
+                            'bottom:10px',
+                            'z-index:2147483647',
+                            'background:#1e1e2e',
+                            'color:#cdd6f4',
+                            'border:1px solid #45475a',
+                            'border-radius:8px',
+                            'padding:6px 10px',
+                            'font-family:system-ui,-apple-system,sans-serif',
+                            'font-size:12px',
+                            'display:flex',
+                            'align-items:center',
+                            'gap:8px',
+                            'box-shadow:0 4px 14px rgba(0,0,0,0.45)'
+                        ].join(';');
 
-                    const status = document.createElement('span');
-                    status.id = BRIDGE_ID + '-status';
-                    status.textContent = 'Overrides: None';
+                        const status = document.createElement('span');
+                        status.id = BRIDGE_ID + '-status';
+                        status.textContent = 'Overrides: None';
 
-                    const pickBtn = document.createElement('button');
-                    pickBtn.textContent = 'Select Folder';
-                    pickBtn.style.cssText = 'background:#4fc3f7;color:#111;border:none;border-radius:4px;padding:4px 8px;font-weight:600;cursor:pointer;';
-                    pickBtn.onclick = function() { triggerChooseFolder(); };
+                        const pickBtn = document.createElement('button');
+                        pickBtn.id = BRIDGE_ID + '-pick';
+                        pickBtn.textContent = 'Select Folder';
+                        pickBtn.style.cssText = 'background:#4fc3f7;color:#111;border:none;border-radius:4px;padding:4px 8px;font-weight:600;cursor:pointer;';
+                        pickBtn.onclick = function() { triggerChooseFolder(); };
 
-                    const toggleBtn = document.createElement('button');
-                    toggleBtn.textContent = 'Files';
-                    toggleBtn.style.cssText = 'background:#313244;color:#cdd6f4;border:none;border-radius:4px;padding:4px 8px;cursor:pointer;';
+                        const toggleBtn = document.createElement('button');
+                        toggleBtn.id = BRIDGE_ID + '-toggle';
+                        toggleBtn.textContent = 'Files';
+                        toggleBtn.style.cssText = 'background:#313244;color:#cdd6f4;border:none;border-radius:4px;padding:4px 8px;cursor:pointer;';
 
-                    const panel = document.createElement('div');
-                    panel.id = BRIDGE_ID + '-panel';
-                    panel.style.cssText = 'display:none;position:fixed;right:10px;bottom:48px;z-index:2147483647;width:260px;max-height:220px;overflow:auto;background:#181825;color:#cdd6f4;border:1px solid #45475a;border-radius:6px;padding:8px;font-size:12px;';
+                        const panel = document.createElement('div');
+                        panel.id = BRIDGE_ID + '-panel';
+                        panel.style.cssText = [
+                            'display:none',
+                            'position:fixed',
+                            'right:10px',
+                            'bottom:48px',
+                            'z-index:2147483647',
+                            'width:310px',
+                            'max-height:360px',
+                            'overflow:auto',
+                            'background:#181825',
+                            'color:#cdd6f4',
+                            'border:1px solid #45475a',
+                            'border-radius:8px',
+                            'padding:8px',
+                            'font-size:12px',
+                            'box-shadow:0 8px 24px rgba(0,0,0,0.55)'
+                        ].join(';');
 
-                    toggleBtn.onclick = function() {
-                        panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
-                        renderPanel();
-                    };
+                        toggleBtn.onclick = function() {
+                            panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+                            renderPanel();
+                        };
 
-                    bar.appendChild(status);
-                    bar.appendChild(pickBtn);
-                    bar.appendChild(toggleBtn);
-                    document.body.appendChild(bar);
-                    document.body.appendChild(panel);
+                        bar.appendChild(status);
+                        bar.appendChild(pickBtn);
+                        bar.appendChild(toggleBtn);
+                        document.body.appendChild(bar);
+                        document.body.appendChild(panel);
+                    }
+
+                    const pickBtn = document.getElementById(BRIDGE_ID + '-pick');
+                    if (pickBtn) {
+                        // (1) Hide Select Folder button once a folder is chosen
+                        pickBtn.style.display = state.hasFolder ? 'none' : 'inline-block';
+                    }
+                }
+
+                function buildTreeHtml(relPath, depth) {
+                    const entries = safeList(relPath);
+                    if (!entries.length) {
+                        return depth === 0
+                            ? '<div style="color:#7f849c;padding:6px;">Folder is empty.</div>'
+                            : '';
+                    }
+
+                    // Sort: directories first, then files
+                    entries.sort(function(a, b) {
+                        if (Boolean(a.directory) !== Boolean(b.directory)) {
+                            return a.directory ? -1 : 1;
+                        }
+                        return String(a.name || '').localeCompare(String(b.name || ''));
+                    });
+
+                    return entries.map(function(item) {
+                        const name = String(item.name || '');
+                        const itemPath = relPath ? (relPath + '/' + name) : name;
+                        const pad = 6 + depth * 14;
+
+                        if (item.directory) {
+                            const isOpen = state.expandedDirs.has(itemPath);
+                            const arrow = isOpen ? '▾' : '▸';
+                            const childrenHtml = isOpen ? buildTreeHtml(itemPath, depth + 1) : '';
+                            return (
+                                '<div>' +
+                                    '<div data-dir="' + encodeURIComponent(itemPath) + '" ' +
+                                         'style="padding:4px 6px 4px ' + pad + 'px;cursor:pointer;border-radius:4px;user-select:none;color:#89b4fa;">' +
+                                        arrow + ' 📁 ' + escapeHtml(name) +
+                                    '</div>' +
+                                    childrenHtml +
+                                '</div>'
+                            );
+                        } else {
+                            const active = state.activeFilePath === itemPath;
+                            return (
+                                '<div data-file="' + encodeURIComponent(itemPath) + '" ' +
+                                     'style="padding:4px 6px 4px ' + pad + 'px;cursor:pointer;border-radius:4px;' +
+                                            'background:' + (active ? '#313244' : 'transparent') + ';' +
+                                            'color:' + (active ? '#a6e3a1' : '#cdd6f4') + ';">' +
+                                    '📄 ' + escapeHtml(name) +
+                                '</div>'
+                            );
+                        }
+                    }).join('');
+                }
+
+                function escapeHtml(str) {
+                    return String(str)
+                        .replace(/&/g, '&amp;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;')
+                        .replace(/"/g, '&quot;');
+                }
+
+                function openFileInEditor(filePath) {
+                    const content = safeReadFile(filePath);
+                    state.activeFilePath = filePath;
+                    state.activeFileContent = content !== null ? String(content) : '';
+
+                    const panel = document.getElementById(BRIDGE_ID + '-panel');
+                    if (!panel) return;
+                    panel.style.display = 'block';
+                    renderPanel();
                 }
 
                 function renderPanel() {
                     const panel = document.getElementById(BRIDGE_ID + '-panel');
                     if (!panel) return;
-                    if (!currentEntries.length) {
-                        panel.textContent = currentFolderName
-                            ? 'Folder "' + currentFolderName + '" is empty or unreadable.'
-                            : 'No overrides folder selected.';
+
+                    if (!state.hasFolder) {
+                        panel.innerHTML = '<div style="color:#7f849c;padding:6px;">No overrides folder selected.</div>';
                         return;
                     }
-                    panel.innerHTML = currentEntries.map(function(item) {
-                        const prefix = item.directory ? '[DIR] ' : '[FILE] ';
-                        const name = String(item.name || '').replace(/[<>&]/g, '');
-                        return '<div style="padding:3px 2px;border-bottom:1px solid #262637;">' + prefix + name + '</div>';
-                    }).join('');
+
+                    const header =
+                        '<div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid #313244;">' +
+                            '<strong style="color:#f5e0dc;">📁 ' + escapeHtml(state.folderName || 'Overrides') + '</strong>' +
+                            '<span style="font-size:11px;color:#a6e3a1;">' + (state.overridesEnabled ? 'OVERRIDE ON' : 'READY') + '</span>' +
+                        '</div>';
+
+                    const treeHtml = '<div id="' + BRIDGE_ID + '-tree">' + buildTreeHtml('', 0) + '</div>';
+
+                    const editorHtml = state.activeFilePath
+                        ? (
+                            '<div style="margin-top:8px;padding-top:8px;border-top:1px solid #313244;">' +
+                                '<div style="font-size:11px;color:#94e2d5;margin-bottom:4px;">Editing: ' + escapeHtml(state.activeFilePath) + '</div>' +
+                                '<textarea id="' + BRIDGE_ID + '-editor" style="width:100%;height:120px;background:#11111b;color:#cdd6f4;border:1px solid #45475a;border-radius:4px;padding:6px;font-family:monospace;font-size:11px;box-sizing:border-box;">' +
+                                    escapeHtml(state.activeFileContent) +
+                                '</textarea>' +
+                                '<div style="display:flex;gap:6px;margin-top:6px;">' +
+                                    '<button id="' + BRIDGE_ID + '-save" style="background:#a6e3a1;color:#111;border:none;border-radius:4px;padding:4px 8px;font-weight:600;cursor:pointer;">Save (Ctrl+S)</button>' +
+                                    '<button id="' + BRIDGE_ID + '-apply" style="background:#f9e2af;color:#111;border:none;border-radius:4px;padding:4px 8px;font-weight:600;cursor:pointer;">Apply (Ctrl+Shift+R)</button>' +
+                                '</div>' +
+                            '</div>'
+                        )
+                        : '';
+
+                    panel.innerHTML = header + treeHtml + editorHtml;
+
+                    panel.querySelectorAll('[data-dir]').forEach(function(el) {
+                        el.onclick = function() {
+                            const dir = decodeURIComponent(el.getAttribute('data-dir') || '');
+                            if (state.expandedDirs.has(dir)) state.expandedDirs.delete(dir);
+                            else state.expandedDirs.add(dir);
+                            renderPanel();
+                        };
+                    });
+
+                    panel.querySelectorAll('[data-file]').forEach(function(el) {
+                        el.onclick = function() {
+                            const file = decodeURIComponent(el.getAttribute('data-file') || '');
+                            openFileInEditor(file);
+                        };
+                    });
+
+                    const saveBtn = document.getElementById(BRIDGE_ID + '-save');
+                    if (saveBtn) {
+                        saveBtn.onclick = function() { saveActiveFile(); };
+                    }
+
+                    const applyBtn = document.getElementById(BRIDGE_ID + '-apply');
+                    if (applyBtn) {
+                        applyBtn.onclick = function() {
+                            saveActiveFile();
+                            notifyOverridesReload(true);
+                        };
+                    }
+                }
+
+                function saveActiveFile() {
+                    if (!state.activeFilePath) return false;
+                    const editor = document.getElementById(BRIDGE_ID + '-editor');
+                    const content = editor ? editor.value : state.activeFileContent;
+                    const ok = safeWriteFile(state.activeFilePath, content);
+                    if (ok) {
+                        state.activeFileContent = content;
+                        const status = document.getElementById(BRIDGE_ID + '-status');
+                        if (status) status.textContent = 'Saved: ' + state.activeFilePath;
+                    }
+                    return ok;
+                }
+
+                function handleOverrideContentForUrl(rawUrl, fallbackContent) {
+                    // (3) Never ask for folder again if one is already selected
+                    if (!state.hasFolder) {
+                        triggerChooseFolder();
+                        return;
+                    }
+
+                    const relPath = urlToOverrideRelativePath(rawUrl || state.lastSelectedUrl || 'resource.txt');
+                    const parts = relPath.split('/');
+                    parts.pop();
+                    let acc = '';
+                    parts.forEach(function(p) {
+                        acc = acc ? (acc + '/' + p) : p;
+                        state.expandedDirs.add(acc);
+                    });
+
+                    const writeAndOpen = function(text) {
+                        safeWriteFile(relPath, text || '');
+                        openFileInEditor(relPath);
+                    };
+
+                    if (typeof fallbackContent === 'string') {
+                        writeAndOpen(fallbackContent);
+                        return;
+                    }
+
+                    if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+                        fetch(rawUrl)
+                            .then(function(r) { return r.text(); })
+                            .then(writeAndOpen)
+                            .catch(function() { writeAndOpen(''); });
+                    } else {
+                        writeAndOpen('');
+                    }
                 }
 
                 function refreshOverridesState(folderName) {
                     const bridge = getBridge();
-                    const hasFolder = bridge && typeof bridge.hasFolder === 'function' ? bridge.hasFolder() : false;
-                    currentFolderName = folderName || (bridge && typeof bridge.getFolderName === 'function' ? bridge.getFolderName() : '');
-                    currentEntries = hasFolder ? safeList('') : [];
+                    state.hasFolder = bridge && typeof bridge.hasFolder === 'function' ? Boolean(bridge.hasFolder()) : false;
+                    state.folderName = folderName || (bridge && typeof bridge.getFolderName === 'function' ? bridge.getFolderName() : '') || '';
 
                     ensureUiBar();
+                    hideNativeSelectFolderButtons();
+
                     const status = document.getElementById(BRIDGE_ID + '-status');
                     if (status) {
-                        status.textContent = hasFolder
-                            ? 'Overrides: ' + (currentFolderName || 'Selected') + ' (' + currentEntries.length + ')'
+                        status.textContent = state.hasFolder
+                            ? 'Overrides: ' + (state.folderName || 'Selected')
                             : 'Overrides: None';
+                    }
+
+                    const panel = document.getElementById(BRIDGE_ID + '-panel');
+                    if (panel && state.hasFolder && panel.style.display === 'none') {
+                        panel.style.display = 'block';
                     }
                     renderPanel();
                 }
@@ -234,12 +521,35 @@ class DevToolsServer(
                     refreshOverridesState(folderName);
                 };
 
-                // Intercept clicks on "Select folder" inside Sources > Overrides
+                // Track selected URLs & intercept "Override content" clicks
                 document.addEventListener('click', function(ev) {
-                    const target = ev.target && ev.target.closest ? ev.target.closest('button,[role="button"],.add-folder-button,x-link') : null;
+                    const target = ev.target && ev.target.closest
+                        ? ev.target.closest('button,[role="button"],.add-folder-button,x-link,.tree-outline-item,[aria-label]')
+                        : null;
                     if (!target) return;
+
                     const label = (target.textContent || target.getAttribute('aria-label') || '').trim().toLowerCase();
+
+                    // Track URL if visible
+                    const maybeUrl = target.getAttribute('title') || target.getAttribute('aria-label') || '';
+                    if (/^https?:\/\//i.test(maybeUrl)) {
+                        state.lastSelectedUrl = maybeUrl;
+                    }
+
+                    if (label.includes('override content')) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOverrideContentForUrl(state.lastSelectedUrl);
+                        return;
+                    }
+
                     if (label.includes('select folder') || label.includes('add folder')) {
+                        if (state.hasFolder) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            refreshOverridesState(state.folderName);
+                            return;
+                        }
                         if (triggerChooseFolder()) {
                             ev.preventDefault();
                             ev.stopPropagation();
@@ -247,11 +557,38 @@ class DevToolsServer(
                     }
                 }, true);
 
+                // (4) Ctrl+S (save) and Ctrl+Shift+R (reload with overrides)
+                window.addEventListener('keydown', function(ev) {
+                    const isMod = ev.ctrlKey || ev.metaKey;
+                    if (!isMod) return;
+
+                    const key = (ev.key || '').toLowerCase();
+                    if (key === 's' && !ev.shiftKey) {
+                        if (state.activeFilePath) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            saveActiveFile();
+                        }
+                    } else if (key === 'r' && ev.shiftKey) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        saveActiveFile();
+                        notifyOverridesReload(true);
+                    }
+                }, true);
+
                 const hookTimer = setInterval(function() {
                     hookInspectorHost();
                     if (document.body) {
                         ensureUiBar();
-                        refreshOverridesState(window.__androidOverridesFolderName || '');
+                        if (!state.hasFolder) {
+                            const bridge = getBridge();
+                            if (bridge && typeof bridge.hasFolder === 'function' && bridge.hasFolder()) {
+                                refreshOverridesState(window.__androidOverridesFolderName || '');
+                            }
+                        } else {
+                            hideNativeSelectFolderButtons();
+                        }
                     }
                 }, 800);
 
@@ -263,7 +600,7 @@ class DevToolsServer(
     private fun serveHostedRedirect(uri: String, session: IHTTPSession): Response {
         if (uri.endsWith(".html")) {
             val wsParam = session.parameters["ws"]?.firstOrNull() ?: ""
-            val hostedUrl = "$HOSTED_DEVTOOLS_BASE${uri}" +
+            val hostedUrl = "$" + "HOSTED_DEVTOOLS_BASE" + "$" + "{uri}" +
                 if (wsParam.isNotEmpty()) "?ws=$wsParam" else ""
 
             val shimHtml = """
