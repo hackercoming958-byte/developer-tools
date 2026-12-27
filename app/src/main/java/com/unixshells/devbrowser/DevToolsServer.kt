@@ -477,7 +477,14 @@ class DevToolsServer(
                         return;
                     }
 
-                    const relPath = urlToOverrideRelativePath(rawUrl || state.lastSelectedUrl || 'resource.txt');
+                    const sourceUrl = rawUrl || state.lastSelectedUrl;
+                    if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl)) {
+                        const status = document.getElementById(BRIDGE_ID + '-status');
+                        if (status) status.textContent = 'Could not identify the selected resource URL';
+                        return;
+                    }
+
+                    const relPath = urlToOverrideRelativePath(sourceUrl);
                     const parts = relPath.split('/');
                     parts.pop();
                     let acc = '';
@@ -487,7 +494,11 @@ class DevToolsServer(
                     });
 
                     const writeAndOpen = function(text) {
-                        safeWriteFile(relPath, text || '');
+                        if (!safeWriteFile(relPath, text || '')) {
+                            const status = document.getElementById(BRIDGE_ID + '-status');
+                            if (status) status.textContent = 'Could not save resource into Overrides folder';
+                            return;
+                        }
                         openFileInEditor(relPath);
                     };
 
@@ -496,14 +507,17 @@ class DevToolsServer(
                         return;
                     }
 
-                    if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
-                        fetch(rawUrl)
-                            .then(function(r) { return r.text(); })
-                            .then(writeAndOpen)
-                            .catch(function() { writeAndOpen(''); });
-                    } else {
-                        writeAndOpen('');
-                    }
+                    fetch(sourceUrl)
+                        .then(function(response) {
+                            if (!response.ok) throw new Error('HTTP ' + response.status);
+                            return response.text();
+                        })
+                        .then(writeAndOpen)
+                        .catch(function(error) {
+                            console.warn('Could not load selected resource for override:', error);
+                            const status = document.getElementById(BRIDGE_ID + '-status');
+                            if (status) status.textContent = 'Could not load resource content (check CORS/access)';
+                        });
                 }
 
                 function refreshOverridesState(folderName) {
@@ -551,18 +565,19 @@ class DevToolsServer(
                     if (!target) return;
 
                     // Look through the clicked DevTools item and its ancestors for a resource URL.
-                    for (let i = 0; i < elements.length; i++) {
+                    let clickedUrl = '';
+                    for (let i = 0; i < elements.length && !clickedUrl; i++) {
                         const node = elements[i];
                         const candidates = ['data-url', 'data-href', 'href', 'title', 'aria-label'];
                         for (let j = 0; j < candidates.length; j++) {
                             const value = node.getAttribute && node.getAttribute(candidates[j]);
                             if (value && /^https?:\/\//i.test(value)) {
-                                state.lastSelectedUrl = value;
+                                clickedUrl = value;
                                 break;
                             }
                         }
-                        if (state.lastSelectedUrl) break;
                     }
+                    if (clickedUrl) state.lastSelectedUrl = clickedUrl;
 
                     const label = (target.textContent || target.getAttribute('aria-label') || '').trim().toLowerCase();
 
