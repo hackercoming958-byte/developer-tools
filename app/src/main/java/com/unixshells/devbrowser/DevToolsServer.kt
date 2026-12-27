@@ -108,6 +108,7 @@ class DevToolsServer(
                     activeFilePath: '',
                     activeFileContent: '',
                     lastSelectedUrl: '',
+                    pendingOverrideUrl: '',
                     overridesEnabled: false
                 };
 
@@ -190,7 +191,12 @@ class DevToolsServer(
                 function urlToOverrideRelativePath(rawUrl) {
                     try {
                         const u = new URL(rawUrl);
-                        const cleanPath = (u.pathname || '/').replace(/^\/+/, '') || 'index.html';
+                        const rawParts = (u.pathname || '/').split('/').filter(Boolean);
+                        const cleanParts = rawParts.map(function(part) {
+                            try { return decodeURIComponent(part); }
+                            catch (_) { return part; }
+                        });
+                        const cleanPath = cleanParts.join('/') || 'index.html';
                         const safeHost = u.host.replace(/[^a-zA-Z0-9._-]/g, '_');
                         return safeHost + '/' + cleanPath;
                     } catch (e) {
@@ -466,6 +472,7 @@ class DevToolsServer(
                 function handleOverrideContentForUrl(rawUrl, fallbackContent) {
                     // (3) Never ask for folder again if one is already selected
                     if (!state.hasFolder) {
+                        state.pendingOverrideUrl = rawUrl || state.lastSelectedUrl || '';
                         triggerChooseFolder();
                         return;
                     }
@@ -500,6 +507,7 @@ class DevToolsServer(
                 }
 
                 function refreshOverridesState(folderName) {
+                    const wasFolderSelected = state.hasFolder;
                     const bridge = getBridge();
                     state.hasFolder = bridge && typeof bridge.hasFolder === 'function' ? Boolean(bridge.hasFolder()) : false;
                     state.folderName = folderName || (bridge && typeof bridge.getFolderName === 'function' ? bridge.getFolderName() : '') || '';
@@ -519,6 +527,13 @@ class DevToolsServer(
                         panel.style.display = 'block';
                     }
                     renderPanel();
+
+                    // Resume an Override content action after Android returns the selected folder.
+                    if (!wasFolderSelected && state.hasFolder && state.pendingOverrideUrl) {
+                        const pendingUrl = state.pendingOverrideUrl;
+                        state.pendingOverrideUrl = '';
+                        setTimeout(function() { handleOverrideContentForUrl(pendingUrl); }, 0);
+                    }
                 }
 
                 window.__androidOverridesFolderReady = function(folderName) {
