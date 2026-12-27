@@ -851,7 +851,8 @@ class MainActivity : AppCompatActivity() {
             val root = overridesRoot ?: return null
             val uri = Uri.parse(rawUrl)
             if (uri.scheme != "http" && uri.scheme != "https") return null
-            val host = uri.authority?.lowercase() ?: uri.host?.lowercase() ?: return null
+            val rawHost = uri.authority?.lowercase() ?: uri.host?.lowercase() ?: return null
+            val host = rawHost.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
             val pathParts = uri.pathSegments
             if (pathParts.any { it == "." || it == ".." || it.contains("/") || it.contains("\\") }) {
