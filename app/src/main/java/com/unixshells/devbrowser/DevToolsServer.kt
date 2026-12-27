@@ -50,7 +50,7 @@ class DevToolsServer(
     }
 
     private fun serveBundled(uri: String, @Suppress("UNUSED_PARAMETER") session: IHTTPSession): Response {
-        val assetPath = "$" + "{DEVTOOLS_ASSETS_PATH}" + "$" + "{uri}"
+        val assetPath = "$DEVTOOLS_ASSETS_PATH${uri}"
 
         return try {
             val mimeType = getMimeType(uri)
@@ -64,7 +64,7 @@ class DevToolsServer(
             }
         } catch (e: IOException) {
             try {
-                val html = context.assets.open("$" + "{assetPath}/index.html")
+                val html = context.assets.open("${assetPath}/index.html")
                     .bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
                 val injected = injectOverridesBridge(html)
                 newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", injected)
@@ -600,7 +600,7 @@ class DevToolsServer(
     private fun serveHostedRedirect(uri: String, session: IHTTPSession): Response {
         if (uri.endsWith(".html")) {
             val wsParam = session.parameters["ws"]?.firstOrNull() ?: ""
-            val hostedUrl = "$" + "HOSTED_DEVTOOLS_BASE" + "$" + "{uri}" +
+            val hostedUrl = "$HOSTED_DEVTOOLS_BASE${uri}" +
                 if (wsParam.isNotEmpty()) "?ws=$wsParam" else ""
 
             val shimHtml = """
